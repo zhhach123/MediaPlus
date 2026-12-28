@@ -1,0 +1,44 @@
+package com.zhhach.mediaplus.feature.anime.model
+
+enum class AnimeSourceId(
+    val displayName: String,
+    val defaultDomain: String
+) {
+    GIRIGIRI("Girigiri爱动漫", "https://ani.girigirilove.com"),
+    AGEDM("AGE动漫", "https://www.agedm.io"),
+    SILISILI("嘶哩嘶哩", "https://www.silisili.link"),
+    CYCANIME("次元城", "https://www.cycani.org"),
+    NTDM("NT动漫", "https://www.ntdm8.com");
+}
+
+data class AnimeItem(
+    val title: String,
+    val imgUrl: String,
+    val detailUrl: String,
+    val episodeInfo: String = ""
+)
+
+data class AnimeSection(
+    val title: String,
+    val moreUrl: String = "",
+    val animes: List<AnimeItem>
+)
+
+data class AnimeEpisode(
+    val name: String,
+    val url: String
+)
+
+data class AnimeDetail(
+    val title: String,
+    val imgUrl: String,
+    val description: String,
+    val tags: List<String>,
+    val channels: Map<Int, List<AnimeEpisode>>,
+    val relatedAnimes: List<AnimeItem>
+)
+
+data class AnimeVideoStream(
+    val url: String,
+    val headers: Map<String, String> = emptyMap()
+)

@@ -1,0 +1,151 @@
+package com.zhhach.mediaplus
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.zhhach.mediaplus.core.update.AppUpdateHost
+import com.zhhach.mediaplus.feature.anime.ui.AnimeScreen
+import com.zhhach.mediaplus.feature.anime.ui.AnimeViewModel
+import com.zhhach.mediaplus.feature.movie.ui.MovieScreen
+import com.zhhach.mediaplus.feature.movie.ui.MovieViewModel
+import com.zhhach.mediaplus.feature.music.ui.MiniAudioPlayerBar
+import com.zhhach.mediaplus.feature.music.ui.MusicScreen
+import com.zhhach.mediaplus.feature.music.ui.MusicViewModel
+import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.feature.player.VideoPlayerScreen
+import com.zhhach.mediaplus.feature.settings.ui.SettingsScreen
+import com.zhhach.mediaplus.ui.theme.MediaPlusTheme
+
+enum class MediaModule(
+    val label: String,
+    val icon: ImageVector
+) {
+    ANIME("动漫", Icons.Rounded.LiveTv),
+    MOVIE("影视", Icons.Rounded.Movie),
+    MUSIC("音乐", Icons.Rounded.MusicNote)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MediaPlusTheme {
+                MediaPlusRoot()
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaPlusRoot() {
+    var activeModule by rememberSaveable { mutableStateOf(MediaModule.ANIME) }
+    var activeVideoRequest by remember { mutableStateOf<VideoPlayRequest?>(null) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+
+    val animeViewModel: AnimeViewModel = viewModel()
+    val movieViewModel: MovieViewModel = viewModel()
+    val musicViewModel: MusicViewModel = viewModel()
+    val updateManager = remember { MediaPlusApp.getInstance().pgyerUpdateManager }
+
+    // Startup silent update check via Pgyer API v2
+    LaunchedEffect(Unit) {
+        if (updateManager.isConfigured()) {
+            updateManager.checkForUpdate(silent = true)
+        }
+    }
+
+    if (activeVideoRequest != null) {
+        BackHandler { activeVideoRequest = null }
+        VideoPlayerScreen(
+            request = activeVideoRequest!!,
+            onBack = { activeVideoRequest = null }
+        )
+        return
+    }
+
+    if (showSettings) {
+        BackHandler { showSettings = false }
+        Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+            SettingsScreen(
+                onBack = { showSettings = false },
+                onLibvioDomainChanged = { movieViewModel.syncLibvioDomainAndReload() },
+                onAnimeDomainChanged = { animeViewModel.loadHome() },
+                modifier = Modifier.padding(innerPadding)
+            )
+        }
+        AppUpdateHost()
+        return
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        bottomBar = {
+            Column {
+                MiniAudioPlayerBar()
+                NavigationBar {
+                    MediaModule.entries.forEach { module ->
+                        NavigationBarItem(
+                            selected = activeModule == module,
+                            onClick = { activeModule = module },
+                            icon = { Icon(module.icon, contentDescription = module.label) },
+                            label = { Text(module.label) }
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (activeModule) {
+                MediaModule.ANIME -> AnimeScreen(
+                    viewModel = animeViewModel,
+                    onPlayVideo = { activeVideoRequest = it },
+                    onOpenSettings = { showSettings = true }
+                )
+
+                MediaModule.MOVIE -> MovieScreen(
+                    viewModel = movieViewModel,
+                    onPlayVideo = { activeVideoRequest = it },
+                    onOpenSettings = { showSettings = true }
+                )
+
+                MediaModule.MUSIC -> MusicScreen(
+                    viewModel = musicViewModel,
+                    onOpenSettings = { showSettings = true }
+                )
+            }
+        }
+    }
+
+    AppUpdateHost()
+}

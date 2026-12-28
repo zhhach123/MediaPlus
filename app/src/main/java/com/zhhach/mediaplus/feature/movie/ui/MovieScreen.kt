@@ -1,0 +1,797 @@
+package com.zhhach.mediaplus.feature.movie.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryTabRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import coil3.compose.AsyncImage
+import com.zhhach.mediaplus.core.util.FormatUtil
+import com.zhhach.mediaplus.feature.movie.model.MagnetItem
+import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
+import com.zhhach.mediaplus.feature.movie.model.TorrentTask
+import com.zhhach.mediaplus.feature.movie.model.TorrentTaskState
+import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+
+@Composable
+fun MovieScreen(
+    viewModel: MovieViewModel,
+    onPlayVideo: (VideoPlayRequest) -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val state by viewModel.uiState.collectAsState()
+    val tasks by viewModel.torrentTasks.collectAsState()
+    val context = LocalContext.current
+    var showPasteMagnetDialog by remember { mutableStateOf(false) }
+    var showLibvioDomainDialog by remember { mutableStateOf(false) }
+
+    val openInSystemBrowser: (String, String) -> Unit = { url, extractCode ->
+        if (extractCode.isNotBlank()) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("extract_code", extractCode))
+            Toast.makeText(context, "已复制提取码「$extractCode」，正在跳转浏览器...", Toast.LENGTH_SHORT).show()
+        }
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "未找到可用的浏览器应用，请复制链接手动打开", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val copyToClipboard: (String, String) -> Unit = { label, value ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, value))
+        Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
+    }
+
+    LaunchedEffect(state.toastMessage) {
+        state.toastMessage?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            viewModel.consumeToast()
+        }
+    }
+
+    // Auto-open VideoPlayerScreen once the buffered torrent reaches READY_TO_STREAM or COMPLETED
+    val bufferingTask = remember(tasks, state.bufferingHash) {
+        state.bufferingHash?.let { hash ->
+            tasks.firstOrNull { it.infoHash.equals(hash, ignoreCase = true) }
+        }
+    }
+    LaunchedEffect(bufferingTask?.state, bufferingTask?.streamUrl) {
+        if (bufferingTask != null &&
+            bufferingTask.streamUrl.isNotBlank() &&
+            (bufferingTask.state == TorrentTaskState.READY_TO_STREAM || bufferingTask.state == TorrentTaskState.COMPLETED)
+        ) {
+            val targetUrl = if (bufferingTask.state == TorrentTaskState.COMPLETED && bufferingTask.videoFilePath.isNotBlank()) {
+                "file://${bufferingTask.videoFilePath}"
+            } else {
+                bufferingTask.streamUrl
+            }
+            viewModel.dismissBufferingDialog()
+            onPlayVideo(
+                VideoPlayRequest(
+                    title = bufferingTask.videoFileName.ifBlank { bufferingTask.title },
+                    url = targetUrl,
+                    torrentInfoHash = bufferingTask.infoHash
+                )
+            )
+        }
+    }
+
+    // Show LIBVIO detail & cloud drive links page when an item is selected
+    if (state.selectedLibvioItem != null) {
+        BackHandler { viewModel.closeLibvioDetail() }
+        LibvioDetailView(
+            item = state.selectedLibvioItem!!,
+            detail = state.libvioDetail,
+            isLoading = state.isLibvioDetailLoading,
+            error = state.libvioDetailError,
+            resolvingEntryName = state.resolvingLibvioEntryName,
+            lastResolvedLink = state.lastResolvedCloudLink,
+            onBack = viewModel::closeLibvioDetail,
+            onRetry = { viewModel.openLibvioDetail(state.selectedLibvioItem!!) },
+            onEntryClick = { entry, lineName ->
+                viewModel.resolveAndOpenLibvioEntry(entry, lineName) { resolved ->
+                    openInSystemBrowser(resolved.url, resolved.extractCode)
+                }
+            },
+            onOpenUrlInBrowser = openInSystemBrowser,
+            onCopyText = copyToClipboard,
+            modifier = modifier
+        )
+        return
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+    ) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "影视资源",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Row {
+                IconButton(onClick = { showPasteMagnetDialog = true }) {
+                    Icon(Icons.Rounded.AddLink, contentDescription = "粘贴磁力链接")
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Rounded.Settings, contentDescription = "设置")
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        val tabIndex = MovieSubTab.entries.indexOf(state.activeTab)
+        SecondaryTabRow(selectedTabIndex = tabIndex) {
+            MovieSubTab.entries.forEach { tab ->
+                val title = if (tab == MovieSubTab.TASKS && tasks.isNotEmpty()) {
+                    "${tab.label} (${tasks.size})"
+                } else tab.label
+                Tab(
+                    selected = state.activeTab == tab,
+                    onClick = { viewModel.selectTab(tab) },
+                    text = { Text(title) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (state.activeTab) {
+                MovieSubTab.LIBVIO -> LibvioBrowseTab(
+                    state = state,
+                    onQueryChange = viewModel::onLibvioQueryChange,
+                    onSearch = viewModel::searchLibvio,
+                    onSelectCategory = viewModel::selectLibvioCategory,
+                    onRefresh = {
+                        if (state.isLibvioSearchMode && state.libvioQuery.isNotBlank()) {
+                            viewModel.searchLibvio()
+                        } else {
+                            viewModel.loadLibvioCategory(state.libvioCategory)
+                        }
+                    },
+                    onLoadMore = viewModel::loadMoreLibvio,
+                    onOpenItem = viewModel::openLibvioDetail,
+                    onOpenDomainSettings = { showLibvioDomainDialog = true },
+                    onOpenWebsiteInBrowser = { url -> openInSystemBrowser(url, "") }
+                )
+
+                MovieSubTab.SEARCH -> MagnetSearchTab(
+                    state = state,
+                    onQueryChange = viewModel::onQueryChange,
+                    onSelectSource = viewModel::selectSource,
+                    onSearch = viewModel::search,
+                    onStream = { item -> viewModel.startOnlineStream(item.magnetUri, item.title) },
+                    onDownload = { item -> viewModel.startDownload(item.magnetUri, item.title) },
+                    onCopyMagnet = { item ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("magnet", item.magnetUri))
+                        Toast.makeText(context, "已复制磁力链接", Toast.LENGTH_SHORT).show()
+                    },
+                    onOpenExternal = { item ->
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, item.magnetUri.toUri()))
+                        }.onFailure {
+                            Toast.makeText(context, "未检测到外部磁力/BT应用", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+
+                MovieSubTab.TASKS -> TorrentTasksTab(
+                    tasks = tasks,
+                    onPlay = { task ->
+                        if (task.streamUrl.isNotBlank()) {
+                            val targetUrl = if (task.state == TorrentTaskState.COMPLETED && task.videoFilePath.isNotBlank()) {
+                                "file://${task.videoFilePath}"
+                            } else {
+                                task.streamUrl
+                            }
+                            onPlayVideo(
+                                VideoPlayRequest(
+                                    title = task.videoFileName.ifBlank { task.title },
+                                    url = targetUrl,
+                                    torrentInfoHash = task.infoHash
+                                )
+                            )
+                        } else {
+                            viewModel.startOnlineStream(task.magnetUri, task.title)
+                        }
+                    },
+                    onTogglePause = viewModel::togglePause,
+                    onRemove = { viewModel.removeTask(it.infoHash, deleteFiles = true) }
+                )
+            }
+        }
+    }
+
+    // Live Buffering Dialog for Online Magnet Streaming (边下边播)
+    if (state.bufferingHash != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissBufferingDialog() },
+            title = { Text("正在准备磁力在线播放") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = bufferingTask?.videoFileName?.ifBlank { bufferingTask.title }
+                            ?: "正在连接 DHT / Tracker 节点...",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = bufferingTask?.state?.label ?: "解析磁力元数据...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (bufferingTask != null && bufferingTask.progress > 0f) {
+                        LinearProgressIndicator(
+                            progress = { bufferingTask.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "速度: ${FormatUtil.formatSpeed(bufferingTask?.downloadRateBps ?: 0L)}",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        Text(
+                            text = "节点数: ${bufferingTask?.numPeers ?: 0}",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                    Text(
+                        text = "提示：首尾关键帧缓冲完成后将自动开始播放，也可先转入后台下载。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                if (bufferingTask != null && bufferingTask.streamUrl.isNotBlank()) {
+                    Button(onClick = {
+                        viewModel.dismissBufferingDialog()
+                        onPlayVideo(
+                            VideoPlayRequest(
+                                title = bufferingTask.videoFileName.ifBlank { bufferingTask.title },
+                                url = bufferingTask.streamUrl,
+                                torrentInfoHash = bufferingTask.infoHash
+                            )
+                        )
+                    }) {
+                        Text("立即播放")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    viewModel.dismissBufferingDialog()
+                    viewModel.selectTab(MovieSubTab.TASKS)
+                }) {
+                    Text("转入后台任务")
+                }
+            }
+        )
+    }
+
+    // Paste Magnet Dialog
+    if (showPasteMagnetDialog) {
+        var magnetText by remember { mutableStateOf("") }
+        var nameText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPasteMagnetDialog = false },
+            title = { Text("解析磁力链接") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = magnetText,
+                        onValueChange = { magnetText = it },
+                        label = { Text("粘贴 magnet:?xt=urn:btih:... 链接") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = nameText,
+                        onValueChange = { nameText = it },
+                        label = { Text("自定义任务名称 (可选)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = magnetText.isNotBlank(),
+                    onClick = {
+                        showPasteMagnetDialog = false
+                        viewModel.startOnlineStream(magnetText.trim(), nameText.trim())
+                    }
+                ) {
+                    Text("边下边播")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = magnetText.isNotBlank(),
+                    onClick = {
+                        showPasteMagnetDialog = false
+                        viewModel.startDownload(magnetText.trim(), nameText.trim())
+                    }
+                ) {
+                    Text("离线下载")
+                }
+            }
+        )
+    }
+
+    if (showLibvioDomainDialog) {
+        LibvioDomainDialog(
+            currentUrl = state.libvioBaseUrl,
+            onDismiss = { showLibvioDomainDialog = false },
+            onSave = { newUrl ->
+                showLibvioDomainDialog = false
+                viewModel.updateLibvioBaseUrl(newUrl)
+            }
+        )
+    }
+}
+
+@Composable
+private fun MagnetSearchTab(
+    state: MovieUiState,
+    onQueryChange: (String) -> Unit,
+    onSelectSource: (MagnetSourceId) -> Unit,
+    onSearch: (String?) -> Unit,
+    onStream: (MagnetItem) -> Unit,
+    onDownload: (MagnetItem) -> Unit,
+    onCopyMagnet: (MagnetItem) -> Unit,
+    onOpenExternal: (MagnetItem) -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = state.query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            placeholder = { Text("搜索电影/剧集片名，或直接粘贴磁力链接") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.query.isNotEmpty()) {
+                        IconButton(onClick = { onQueryChange("") }) {
+                            Icon(Icons.Rounded.Clear, contentDescription = "清空")
+                        }
+                    }
+                    TextButton(onClick = {
+                        focusManager.clearFocus()
+                        onSearch(null)
+                    }) { Text("搜索") }
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {
+                focusManager.clearFocus()
+                onSearch(null)
+            })
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(MagnetSourceId.entries) { src ->
+                FilterChip(
+                    selected = state.selectedSource == src,
+                    onClick = { onSelectSource(src) },
+                    label = { Text(src.displayName) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        when {
+            state.isLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator()
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("正在检索磁力索引节点...")
+                    }
+                }
+            }
+
+            state.errorMessage != null -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(20.dp)
+                    ) {
+                        Text(state.errorMessage, color = MaterialTheme.colorScheme.error)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(onClick = { onSearch(null) }) { Text("重试") }
+                    }
+                }
+            }
+
+            state.results.isEmpty() -> {
+                val hotMovies = listOf("Interstellar", "Dune", "Oppenheimer", "Inception", "流浪地球", "哪吒")
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = 30.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "搜索到磁力后可直接在线边下边播，或离线下载到本地",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Text("热门关键词", style = MaterialTheme.typography.labelLarge)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(hotMovies) { kw ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { onSearch(kw) },
+                                label = { Text(kw) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    items(state.results, key = { "${it.sourceName}-${it.infoHash}-${it.title}" }) { item ->
+                        MagnetResultCard(
+                            item = item,
+                            onStream = { onStream(item) },
+                            onDownload = { onDownload(item) },
+                            onCopy = { onCopyMagnet(item) },
+                            onExternal = { onOpenExternal(item) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MagnetResultCard(
+    item: MagnetItem,
+    onStream: () -> Unit,
+    onDownload: () -> Unit,
+    onCopy: () -> Unit,
+    onExternal: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                if (item.posterUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = item.posterUrl,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 56.dp, height = 82.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SmallPill(item.sourceName, MaterialTheme.colorScheme.primary)
+                        item.qualityTags.forEach { tag ->
+                            SmallPill(tag, Color(0xFF00897B))
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = buildString {
+                            append("大小: ${item.sizeText}")
+                            if (item.seeders > 0 || item.leechers > 0) {
+                                append(" · 做种 ${item.seeders} / 下载 ${item.leechers}")
+                            }
+                            if (item.dateText.isNotBlank()) {
+                                append(" · ${item.dateText}")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onStream,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.PlayCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("在线播放", maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = onDownload,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("下载", maxLines = 1)
+                }
+                IconButton(onClick = onCopy) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制磁力")
+                }
+                IconButton(onClick = onExternal) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "外部打开")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TorrentTasksTab(
+    tasks: List<TorrentTask>,
+    onPlay: (TorrentTask) -> Unit,
+    onTogglePause: (String) -> Unit,
+    onRemove: (TorrentTask) -> Unit
+) {
+    if (tasks.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.size(44.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("暂无磁力下载或播放任务", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(bottom = 16.dp)
+    ) {
+        items(tasks, key = { it.infoHash }) { task ->
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = task.videoFileName.ifBlank { task.title },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        SmallPill(
+                            text = task.state.label,
+                            color = when (task.state) {
+                                TorrentTaskState.READY_TO_STREAM, TorrentTaskState.COMPLETED -> Color(0xFF2E7D32)
+                                TorrentTaskState.ERROR -> MaterialTheme.colorScheme.error
+                                TorrentTaskState.PAUSED -> Color(0xFF757575)
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                        )
+                    }
+
+                    LinearProgressIndicator(
+                        progress = { task.progress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "${(task.progress * 100).toInt()}% · ${FormatUtil.formatFileSize(task.downloadedSize)} / ${FormatUtil.formatFileSize(task.totalSize)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${FormatUtil.formatSpeed(task.downloadRateBps)} · ${task.numPeers} 节点",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    if (task.errorMessage.isNotBlank()) {
+                        Text(
+                            text = task.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onPlay(task) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (task.state == TorrentTaskState.COMPLETED) "本地播放" else "边下边播")
+                        }
+                        OutlinedButton(
+                            onClick = { onTogglePause(task.infoHash) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (task.state == TorrentTaskState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (task.state == TorrentTaskState.PAUSED) "继续" else "暂停")
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        IconButton(onClick = { onRemove(task) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = "删除任务",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmallPill(text: String, color: Color) {
+    Surface(
+        color = color.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(6.dp)
+    ) {
+        Text(
+            text = text,
+            color = color,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
+}
