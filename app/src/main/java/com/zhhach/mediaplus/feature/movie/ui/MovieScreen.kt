@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
@@ -38,7 +39,9 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
@@ -78,6 +81,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
+import com.zhhach.mediaplus.core.download.VideoCacheStatus
+import com.zhhach.mediaplus.core.download.VideoCacheTask
 import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.movie.model.MagnetItem
 import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
@@ -94,6 +99,7 @@ fun MovieScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val tasks by viewModel.torrentTasks.collectAsState()
+    val videoCacheTasks by viewModel.videoCacheTasks.collectAsState()
     val context = LocalContext.current
     var showPasteMagnetDialog by remember { mutableStateOf(false) }
     var showLibvioDomainDialog by remember { mutableStateOf(false) }
@@ -155,6 +161,42 @@ fun MovieScreen(
         }
     }
 
+    // Show Online Movie detail & M3U8 episode picker when an online item is selected
+    if (state.selectedOnlineItem != null) {
+        val selectedItem = state.selectedOnlineItem!!
+        BackHandler { viewModel.closeOnlineMovieDetail() }
+        OnlineMovieDetailView(
+            item = selectedItem,
+            isLoadingLines = state.isOnlineDetailLoading,
+            linesError = state.onlineDetailError,
+            watchRecord = state.onlineWatchRecord,
+            onBack = viewModel::closeOnlineMovieDetail,
+            onRetryLoadLines = { viewModel.openOnlineMovieDetail(selectedItem.copy(playLines = emptyList())) },
+            onPlayEpisode = { episode, lineIdx, epIdx ->
+                viewModel.recordOnlineWatch(
+                    item = selectedItem,
+                    episodeName = episode.name,
+                    lineIndex = lineIdx,
+                    episodeIndex = epIdx
+                )
+                onPlayVideo(
+                    VideoPlayRequest(
+                        title = "${selectedItem.title} - ${episode.name}",
+                        url = episode.url
+                    )
+                )
+            },
+            onCacheEpisode = { episode ->
+                viewModel.cacheOnlineEpisode(
+                    title = "${selectedItem.title} - ${episode.name}",
+                    url = episode.url
+                )
+            },
+            modifier = modifier
+        )
+        return
+    }
+
     // Show LIBVIO detail & cloud drive links page when an item is selected
     if (state.selectedLibvioItem != null) {
         BackHandler { viewModel.closeLibvioDetail() }
@@ -208,15 +250,22 @@ fun MovieScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         val tabIndex = MovieSubTab.entries.indexOf(state.activeTab)
+        val totalDownloadCount = tasks.size + videoCacheTasks.size
         SecondaryTabRow(selectedTabIndex = tabIndex) {
             MovieSubTab.entries.forEach { tab ->
-                val title = if (tab == MovieSubTab.TASKS && tasks.isNotEmpty()) {
-                    "${tab.label} (${tasks.size})"
+                val title = if (tab == MovieSubTab.TASKS && totalDownloadCount > 0) {
+                    "${tab.label}($totalDownloadCount)"
                 } else tab.label
                 Tab(
                     selected = state.activeTab == tab,
                     onClick = { viewModel.selectTab(tab) },
-                    text = { Text(title) }
+                    text = {
+                        Text(
+                            text = title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 )
             }
         }
@@ -225,6 +274,18 @@ fun MovieScreen(
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (state.activeTab) {
+                MovieSubTab.ONLINE -> OnlineMovieBrowseTab(
+                    state = state,
+                    onQueryChange = viewModel::onOnlineQueryChange,
+                    onSearch = viewModel::searchOnlineMovies,
+                    onToggleSearchAll = viewModel::toggleOnlineSearchAllSources,
+                    onSelectSource = viewModel::selectOnlineSource,
+                    onSelectCategory = viewModel::selectOnlineCategory,
+                    onRefresh = viewModel::refreshOnlineMovies,
+                    onLoadMore = viewModel::loadMoreOnlineMovies,
+                    onOpenItem = viewModel::openOnlineMovieDetail
+                )
+
                 MovieSubTab.LIBVIO -> LibvioBrowseTab(
                     state = state,
                     onQueryChange = viewModel::onLibvioQueryChange,
@@ -266,6 +327,22 @@ fun MovieScreen(
 
                 MovieSubTab.TASKS -> TorrentTasksTab(
                     tasks = tasks,
+                    videoCacheTasks = videoCacheTasks,
+                    videoCachePath = viewModel.getVideoCacheDisplayPath(),
+                    onOpenPathSettings = onOpenSettings,
+                    onPlayCachedVideo = { cacheTask ->
+                        if (cacheTask.playableUri.isNotBlank()) {
+                            onPlayVideo(
+                                VideoPlayRequest(
+                                    title = cacheTask.title,
+                                    url = cacheTask.playableUri
+                                )
+                            )
+                        }
+                    },
+                    onRetryCachedVideo = viewModel::retryVideoCache,
+                    onCancelCachedVideo = viewModel::cancelVideoCache,
+                    onDeleteCachedVideo = viewModel::deleteVideoCache,
                     onPlay = { task ->
                         if (task.streamUrl.isNotBlank()) {
                             val targetUrl = if (task.state == TorrentTaskState.COMPLETED && task.videoFilePath.isNotBlank()) {
@@ -440,10 +517,13 @@ private fun MagnetSearchTab(
     onCopyMagnet: (MagnetItem) -> Unit,
     onOpenExternal: (MagnetItem) -> Unit
 ) {
+    val visibleSources = remember(state.allowAdultSources) {
+        MagnetSourceId.entries.filter { !it.isAdult || state.allowAdultSources }
+    }
     Column(modifier = Modifier.fillMaxSize()) {
         CompactMovieSearchBar(
             query = state.query,
-            placeholder = "搜索电影/剧集片名，或粘贴磁力链接",
+            placeholder = "搜索影视/番剧/番号，或粘贴磁力链接",
             onQueryChange = onQueryChange,
             onSearch = { onSearch(null) }
         )
@@ -451,7 +531,7 @@ private fun MagnetSearchTab(
         Spacer(modifier = Modifier.height(8.dp))
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(MagnetSourceId.entries) { src ->
+            items(visibleSources) { src ->
                 FilterChip(
                     selected = state.selectedSource == src,
                     onClick = { onSelectSource(src) },
@@ -640,22 +720,42 @@ private fun MagnetResultCard(
 @Composable
 private fun TorrentTasksTab(
     tasks: List<TorrentTask>,
+    videoCacheTasks: List<VideoCacheTask>,
+    videoCachePath: String,
+    onOpenPathSettings: () -> Unit,
+    onPlayCachedVideo: (VideoCacheTask) -> Unit,
+    onRetryCachedVideo: (String) -> Unit,
+    onCancelCachedVideo: (String) -> Unit,
+    onDeleteCachedVideo: (String) -> Unit,
     onPlay: (TorrentTask) -> Unit,
     onTogglePause: (String) -> Unit,
     onExport: (TorrentTask) -> Unit,
     onRemove: (TorrentTask) -> Unit
 ) {
-    if (tasks.isEmpty()) {
+    if (tasks.isEmpty() && videoCacheTasks.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Download,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                     modifier = Modifier.size(44.dp)
                 )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text("暂无磁力下载或播放任务", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("暂无离线缓存或磁力下载任务", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = "在线影视/动漫播放页可点「离线缓存」保存到本地或外置 SD 卡",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(onClick = onOpenPathSettings) {
+                    Icon(Icons.Rounded.SdStorage, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("设置缓存路径 / SD 卡")
+                }
             }
         }
         return
@@ -665,6 +765,77 @@ private fun TorrentTasksTab(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
+        // Storage banner
+        item(key = "cache_storage_banner") {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenPathSettings)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SdStorage,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "离线缓存路径：$videoCachePath",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "更改",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        if (videoCacheTasks.isNotEmpty()) {
+            item(key = "section_video_cache") {
+                Text(
+                    text = "在线视频离线缓存 (${videoCacheTasks.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            items(videoCacheTasks, key = { "cache_${it.id}" }) { cacheTask ->
+                VideoCacheTaskCard(
+                    task = cacheTask,
+                    onPlay = { onPlayCachedVideo(cacheTask) },
+                    onRetry = { onRetryCachedVideo(cacheTask.id) },
+                    onCancel = { onCancelCachedVideo(cacheTask.id) },
+                    onDelete = { onDeleteCachedVideo(cacheTask.id) }
+                )
+            }
+        }
+
+        if (tasks.isNotEmpty()) {
+            item(key = "section_torrent_tasks") {
+                Text(
+                    text = "磁力 / BT 任务 (${tasks.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+        }
+
         items(tasks, key = { it.infoHash }) { task ->
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -773,6 +944,161 @@ private fun TorrentTasksTab(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoCacheTaskCard(
+    task: VideoCacheTask,
+    onPlay: () -> Unit,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = task.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                SmallPill(
+                    text = task.status.label,
+                    color = when (task.status) {
+                        VideoCacheStatus.COMPLETED -> Color(0xFF2E7D32)
+                        VideoCacheStatus.FAILED -> MaterialTheme.colorScheme.error
+                        VideoCacheStatus.CANCELED -> Color(0xFF757575)
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                )
+            }
+
+            if (task.status == VideoCacheStatus.PARSING || task.status == VideoCacheStatus.MERGING) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(
+                    progress = { task.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                val leftInfo = buildString {
+                    append("${(task.progress * 100).toInt()}%")
+                    if (task.totalSegments > 0) {
+                        append(" · ${task.downloadedSegments}/${task.totalSegments} 分片")
+                    }
+                    if (task.downloadedBytes > 0L) {
+                        append(" · ${FormatUtil.formatFileSize(task.downloadedBytes)}")
+                    }
+                }
+                Text(
+                    text = leftInfo,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (task.speedBps > 0L && task.status == VideoCacheStatus.DOWNLOADING) {
+                    Text(
+                        text = FormatUtil.formatSpeed(task.speedBps),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            if (task.filteredAdSegments > 0) {
+                Text(
+                    text = "已自动过滤 ${task.filteredAdSegments} 个广告切片",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF2E7D32)
+                )
+            }
+
+            if (task.displayPath.isNotBlank() && task.status == VideoCacheStatus.COMPLETED) {
+                Text(
+                    text = "保存位置: ${task.displayPath}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (task.errorMessage.isNotBlank()) {
+                Text(
+                    text = task.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                when (task.status) {
+                    VideoCacheStatus.COMPLETED -> {
+                        Button(
+                            onClick = onPlay,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("离线播放")
+                        }
+                    }
+
+                    VideoCacheStatus.PARSING, VideoCacheStatus.DOWNLOADING, VideoCacheStatus.MERGING -> {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("取消")
+                        }
+                    }
+
+                    VideoCacheStatus.FAILED, VideoCacheStatus.CANCELED -> {
+                        FilledTonalButton(
+                            onClick = onRetry,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("重试")
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = "删除缓存",
+                        tint = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }

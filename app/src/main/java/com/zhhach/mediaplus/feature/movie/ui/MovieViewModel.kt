@@ -3,6 +3,7 @@ package com.zhhach.mediaplus.feature.movie.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.zhhach.mediaplus.MediaPlusApp
+import com.zhhach.mediaplus.core.download.VideoCacheTask
 import com.zhhach.mediaplus.feature.movie.model.LibvioCategory
 import com.zhhach.mediaplus.feature.movie.model.LibvioDetail
 import com.zhhach.mediaplus.feature.movie.model.LibvioItem
@@ -10,8 +11,13 @@ import com.zhhach.mediaplus.feature.movie.model.LibvioResolvedCloudLink
 import com.zhhach.mediaplus.feature.movie.model.LibvioResourceEntry
 import com.zhhach.mediaplus.feature.movie.model.MagnetItem
 import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieCategory
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieItem
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieSource
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieWatchRecord
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,16 +26,36 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class MovieSubTab(val label: String) {
-    LIBVIO("LIBVIO云盘"),
+    ONLINE("在线影视"),
+    LIBVIO("LIBVIO"),
     SEARCH("磁力搜索"),
-    TASKS("BT任务")
+    TASKS("下载/缓存")
 }
 
 data class MovieUiState(
-    val activeTab: MovieSubTab = MovieSubTab.LIBVIO,
+    val activeTab: MovieSubTab = MovieSubTab.ONLINE,
+    // Online M3U8 streaming state
+    val onlineSources: List<OnlineMovieSource> = emptyList(),
+    val activeOnlineSource: OnlineMovieSource? = null,
+    val onlineCategories: List<OnlineMovieCategory> = listOf(OnlineMovieCategory.LATEST),
+    val selectedOnlineCategory: OnlineMovieCategory = OnlineMovieCategory.LATEST,
+    val onlineQuery: String = "",
+    val isOnlineSearchMode: Boolean = false,
+    val onlineSearchAllSources: Boolean = true,
+    val onlinePage: Int = 1,
+    val onlinePageCount: Int = 1,
+    val onlineItems: List<OnlineMovieItem> = emptyList(),
+    val isOnlineLoading: Boolean = false,
+    val isOnlineLoadingMore: Boolean = false,
+    val onlineError: String? = null,
+    val selectedOnlineItem: OnlineMovieItem? = null,
+    val isOnlineDetailLoading: Boolean = false,
+    val onlineDetailError: String? = null,
+    val onlineWatchRecord: OnlineMovieWatchRecord? = null,
     // Magnet search state
     val query: String = "",
     val selectedSource: MagnetSourceId = MagnetSourceId.ALL,
+    val allowAdultSources: Boolean = true,
     val results: List<MagnetItem> = emptyList(),
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
@@ -57,26 +83,454 @@ data class MovieUiState(
 class MovieViewModel : ViewModel() {
 
     private val app = MediaPlusApp.getInstance()
+    private val onlineMovieRepo = app.onlineMovieRepository
     private val searchRepo = app.magnetSearchRepository
     private val libvioRepo = app.libvioRepository
     private val torrentEngine = app.torrentEngine
+    private val videoCacheManager = app.videoCacheDownloadManager
+
+    private var onlineLoadJob: Job? = null
 
     private val _uiState = MutableStateFlow(
-        MovieUiState(libvioBaseUrl = libvioRepo.getBaseUrl())
+        MovieUiState(
+            onlineSources = onlineMovieRepo.getSources(),
+            activeOnlineSource = onlineMovieRepo.getSelectedSource(),
+            libvioBaseUrl = libvioRepo.getBaseUrl(),
+            allowAdultSources = searchRepo.isAllowAdultSources()
+        )
     )
     val uiState: StateFlow<MovieUiState> = _uiState.asStateFlow()
 
     val torrentTasks: StateFlow<List<TorrentTask>> = torrentEngine.tasks
+    val videoCacheTasks: StateFlow<List<VideoCacheTask>> = videoCacheManager.tasks
+
+    fun getVideoCacheDisplayPath(): String = videoCacheManager.getDisplayPath()
+
+    fun cacheOnlineEpisode(title: String, url: String, referer: String = "") {
+        val existing = videoCacheManager.findTaskBySourceUrl(url)
+        if (existing != null) {
+            _uiState.update { it.copy(toastMessage = "「$title」已在缓存队列中（${existing.status.label}）") }
+            return
+        }
+        videoCacheManager.enqueueDownload(title = title, url = url, referer = referer)
+        _uiState.update {
+            it.copy(toastMessage = "已加入离线缓存：$title → ${videoCacheManager.getDisplayPath()}")
+        }
+    }
+
+    fun retryVideoCache(taskId: String) {
+        videoCacheManager.retryTask(taskId)
+    }
+
+    fun cancelVideoCache(taskId: String) {
+        videoCacheManager.cancelTask(taskId)
+    }
+
+    fun deleteVideoCache(taskId: String) {
+        viewModelScope.launch {
+            videoCacheManager.deleteTask(taskId, deleteFile = true)
+            _uiState.update { it.copy(toastMessage = "已删除离线缓存视频") }
+        }
+    }
 
     init {
-        loadLibvioCategory(LibvioCategory.HOME)
+        loadOnlineSourceData()
     }
 
     fun selectTab(tab: MovieSubTab) {
         _uiState.update { it.copy(activeTab = tab) }
-        if (tab == MovieSubTab.LIBVIO && _uiState.value.libvioItems.isEmpty() && !_uiState.value.isLibvioLoading) {
-            loadLibvioCategory(_uiState.value.libvioCategory)
+        when (tab) {
+            MovieSubTab.ONLINE -> {
+                if (_uiState.value.onlineItems.isEmpty() && !_uiState.value.isOnlineLoading) {
+                    loadOnlineSourceData()
+                }
+            }
+            MovieSubTab.LIBVIO -> {
+                if (_uiState.value.libvioItems.isEmpty() && !_uiState.value.isLibvioLoading) {
+                    loadLibvioCategory(_uiState.value.libvioCategory)
+                }
+            }
+            else -> Unit
         }
+    }
+
+    // ==================== 在线影视 (M3U8 直连) ====================
+
+    fun onOnlineQueryChange(q: String) {
+        _uiState.update { it.copy(onlineQuery = q) }
+    }
+
+    fun toggleOnlineSearchAllSources() {
+        val next = !_uiState.value.onlineSearchAllSources
+        _uiState.update {
+            it.copy(
+                onlineSearchAllSources = next,
+                toastMessage = if (next) "已开启全源聚合搜索" else "已切换为仅搜索当前源"
+            )
+        }
+        if (_uiState.value.isOnlineSearchMode && _uiState.value.onlineQuery.isNotBlank()) {
+            searchOnlineMovies()
+        }
+    }
+
+    fun selectOnlineSource(source: OnlineMovieSource) {
+        onlineMovieRepo.setSelectedSourceId(source.id)
+        _uiState.update {
+            it.copy(
+                activeOnlineSource = source,
+                selectedOnlineCategory = OnlineMovieCategory.LATEST,
+                onlineCategories = listOf(OnlineMovieCategory.LATEST),
+                isOnlineSearchMode = false,
+                onlineQuery = "",
+                onlinePage = 1,
+                onlinePageCount = 1,
+                onlineItems = emptyList(),
+                onlineError = null
+            )
+        }
+        loadOnlineSourceData(forceRefreshCategories = false)
+    }
+
+    fun selectOnlineCategory(category: OnlineMovieCategory) {
+        _uiState.update {
+            it.copy(
+                selectedOnlineCategory = category,
+                isOnlineSearchMode = false,
+                onlineQuery = "",
+                onlinePage = 1,
+                onlinePageCount = 1
+            )
+        }
+        loadOnlineList(category = category, page = 1, append = false)
+    }
+
+    fun loadOnlineSourceData(forceRefreshCategories: Boolean = false) {
+        val source = _uiState.value.activeOnlineSource ?: onlineMovieRepo.getSelectedSource()
+        onlineLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeOnlineSource = source,
+                isOnlineLoading = true,
+                onlineError = null
+            )
+        }
+        onlineLoadJob = viewModelScope.launch {
+            val allowAdult = _uiState.value.allowAdultSources
+            val categoriesResult = runCatching {
+                onlineMovieRepo.fetchCategories(
+                    source = source,
+                    forceRefresh = forceRefreshCategories,
+                    allowAdult = allowAdult
+                )
+            }.getOrDefault(listOf(OnlineMovieCategory.LATEST))
+
+            _uiState.update { it.copy(onlineCategories = categoriesResult) }
+
+            runCatching {
+                onlineMovieRepo.fetchList(
+                    source = source,
+                    categoryId = _uiState.value.selectedOnlineCategory.id,
+                    page = 1,
+                    allowAdult = allowAdult
+                )
+            }.onSuccess { result ->
+                _uiState.update {
+                    it.copy(
+                        isOnlineLoading = false,
+                        onlinePage = result.page,
+                        onlinePageCount = result.pageCount,
+                        onlineItems = result.items,
+                        onlineError = if (result.items.isEmpty()) {
+                            "「${source.name}」暂无可播资源，请尝试切换其他影视源"
+                        } else null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isOnlineLoading = false,
+                        onlineError = "加载「${source.name}」失败: ${err.localizedMessage ?: "网络超时，请切换影视源重试"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadOnlineList(
+        category: OnlineMovieCategory = _uiState.value.selectedOnlineCategory,
+        page: Int = 1,
+        append: Boolean = false
+    ) {
+        val source = _uiState.value.activeOnlineSource ?: onlineMovieRepo.getSelectedSource()
+        if (!append) {
+            onlineLoadJob?.cancel()
+        }
+        _uiState.update {
+            if (append) {
+                it.copy(isOnlineLoadingMore = true, onlineError = null)
+            } else {
+                it.copy(
+                    selectedOnlineCategory = category,
+                    isOnlineSearchMode = false,
+                    isOnlineLoading = true,
+                    onlineError = null,
+                    onlinePage = page
+                )
+            }
+        }
+        onlineLoadJob = viewModelScope.launch {
+            runCatching {
+                onlineMovieRepo.fetchList(
+                    source = source,
+                    categoryId = category.id,
+                    page = page,
+                    allowAdult = _uiState.value.allowAdultSources
+                )
+            }.onSuccess { result ->
+                _uiState.update { cur ->
+                    val merged = if (append) {
+                        (cur.onlineItems + result.items).distinctBy { it.uniqueKey }
+                    } else {
+                        result.items
+                    }
+                    cur.copy(
+                        isOnlineLoading = false,
+                        isOnlineLoadingMore = false,
+                        onlinePage = result.page,
+                        onlinePageCount = result.pageCount,
+                        onlineItems = merged,
+                        onlineError = if (merged.isEmpty()) {
+                            "该分类暂无可播资源，可切换其他分类或影视源"
+                        } else null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isOnlineLoading = false,
+                        isOnlineLoadingMore = false,
+                        onlineError = "加载失败: ${err.localizedMessage ?: "网络超时，请重试或切换源"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadMoreOnlineMovies() {
+        val cur = _uiState.value
+        if (cur.isOnlineLoading || cur.isOnlineLoadingMore) return
+        if (cur.isOnlineSearchMode && cur.onlineSearchAllSources) return
+        if (cur.onlinePage >= cur.onlinePageCount) return
+        val nextPage = cur.onlinePage + 1
+        if (cur.isOnlineSearchMode) {
+            val source = cur.activeOnlineSource ?: onlineMovieRepo.getSelectedSource()
+            _uiState.update { it.copy(isOnlineLoadingMore = true) }
+            viewModelScope.launch {
+                runCatching {
+                    onlineMovieRepo.searchSource(
+                        source = source,
+                        keyword = cur.onlineQuery,
+                        page = nextPage,
+                        allowAdult = _uiState.value.allowAdultSources
+                    )
+                }.onSuccess { result ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isOnlineLoadingMore = false,
+                            onlinePage = result.page,
+                            onlinePageCount = result.pageCount,
+                            onlineItems = (state.onlineItems + result.items).distinctBy { it.uniqueKey }
+                        )
+                    }
+                }.onFailure {
+                    _uiState.update { it.copy(isOnlineLoadingMore = false) }
+                }
+            }
+        } else {
+            loadOnlineList(category = cur.selectedOnlineCategory, page = nextPage, append = true)
+        }
+    }
+
+    fun searchOnlineMovies(customQuery: String? = null) {
+        val keyword = (customQuery ?: _uiState.value.onlineQuery).trim()
+        if (keyword.isEmpty()) {
+            selectOnlineCategory(_uiState.value.selectedOnlineCategory)
+            return
+        }
+        val searchAll = _uiState.value.onlineSearchAllSources
+        val source = _uiState.value.activeOnlineSource ?: onlineMovieRepo.getSelectedSource()
+        onlineLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                onlineQuery = keyword,
+                isOnlineSearchMode = true,
+                isOnlineLoading = true,
+                onlineError = null,
+                onlinePage = 1,
+                onlinePageCount = 1
+            )
+        }
+        onlineLoadJob = viewModelScope.launch {
+            val allowAdult = _uiState.value.allowAdultSources
+            if (searchAll) {
+                runCatching { onlineMovieRepo.searchAllSources(keyword, allowAdult = allowAdult) }
+                    .onSuccess { list ->
+                        _uiState.update {
+                            it.copy(
+                                isOnlineLoading = false,
+                                onlineItems = list,
+                                onlinePage = 1,
+                                onlinePageCount = 1,
+                                onlineError = if (list.isEmpty()) {
+                                    "全源未搜索到「$keyword」，可换简短片名或试试磁力搜索"
+                                } else null
+                            )
+                        }
+                    }
+                    .onFailure { err ->
+                        _uiState.update {
+                            it.copy(
+                                isOnlineLoading = false,
+                                onlineError = "搜索失败: ${err.localizedMessage ?: "网络超时"}"
+                            )
+                        }
+                    }
+            } else {
+                runCatching { onlineMovieRepo.searchSource(source, keyword, page = 1, allowAdult = allowAdult) }
+                    .onSuccess { result ->
+                        _uiState.update {
+                            it.copy(
+                                isOnlineLoading = false,
+                                onlineItems = result.items,
+                                onlinePage = result.page,
+                                onlinePageCount = result.pageCount,
+                                onlineError = if (result.items.isEmpty()) {
+                                    "「${source.name}」未搜索到「$keyword」，可开启全源搜索或换源重试"
+                                } else null
+                            )
+                        }
+                    }
+                    .onFailure { err ->
+                        _uiState.update {
+                            it.copy(
+                                isOnlineLoading = false,
+                                onlineError = "搜索失败: ${err.localizedMessage ?: "网络超时"}"
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    fun refreshOnlineMovies() {
+        val cur = _uiState.value
+        if (cur.isOnlineSearchMode && cur.onlineQuery.isNotBlank()) {
+            searchOnlineMovies()
+        } else {
+            loadOnlineSourceData(forceRefreshCategories = true)
+        }
+    }
+
+    fun openOnlineMovieDetail(item: OnlineMovieItem) {
+        val record = onlineMovieRepo.getWatchRecord(item.uniqueKey)
+        val needsFetch = item.playLines.isEmpty()
+        _uiState.update {
+            it.copy(
+                selectedOnlineItem = item,
+                isOnlineDetailLoading = needsFetch,
+                onlineDetailError = null,
+                onlineWatchRecord = record
+            )
+        }
+        if (needsFetch) {
+            val source = onlineMovieRepo.getSources().firstOrNull { it.id == item.sourceId }
+            if (source == null) {
+                _uiState.update {
+                    it.copy(isOnlineDetailLoading = false, onlineDetailError = "未找到对应影视源")
+                }
+                return
+            }
+            viewModelScope.launch {
+                runCatching {
+                    onlineMovieRepo.fetchDetail(
+                        source = source,
+                        vodId = item.id,
+                        existingItem = item,
+                        allowAdult = _uiState.value.allowAdultSources
+                    )
+                }.onSuccess { full ->
+                    _uiState.update { cur ->
+                        if (cur.selectedOnlineItem?.uniqueKey == item.uniqueKey) {
+                            cur.copy(
+                                selectedOnlineItem = full ?: item,
+                                isOnlineDetailLoading = false,
+                                onlineDetailError = if (full == null || full.playLines.isEmpty()) {
+                                    "暂未解析到可直连播放的 M3U8 线路，请重试或换其他影视源"
+                                } else null
+                            )
+                        } else cur
+                    }
+                }.onFailure { err ->
+                    _uiState.update { cur ->
+                        if (cur.selectedOnlineItem?.uniqueKey == item.uniqueKey) {
+                            cur.copy(
+                                isOnlineDetailLoading = false,
+                                onlineDetailError = "获取播放线路失败: ${err.localizedMessage ?: "网络超时，请重试"}"
+                            )
+                        } else cur
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeOnlineMovieDetail() {
+        _uiState.update {
+            it.copy(
+                selectedOnlineItem = null,
+                isOnlineDetailLoading = false,
+                onlineDetailError = null,
+                onlineWatchRecord = null
+            )
+        }
+    }
+
+    fun recordOnlineWatch(
+        item: OnlineMovieItem,
+        episodeName: String,
+        lineIndex: Int,
+        episodeIndex: Int
+    ) {
+        val record = OnlineMovieWatchRecord(
+            uniqueKey = item.uniqueKey,
+            sourceId = item.sourceId,
+            vodId = item.id,
+            title = item.title,
+            episodeName = episodeName,
+            lineIndex = lineIndex,
+            episodeIndex = episodeIndex
+        )
+        onlineMovieRepo.saveWatchRecord(record)
+        _uiState.update { cur ->
+            if (cur.selectedOnlineItem?.uniqueKey == item.uniqueKey) {
+                cur.copy(onlineWatchRecord = record)
+            } else cur
+        }
+    }
+
+    fun syncOnlineSourcesAndReload() {
+        val sources = onlineMovieRepo.getSources()
+        val selected = onlineMovieRepo.getSelectedSource()
+        _uiState.update {
+            it.copy(
+                onlineSources = sources,
+                activeOnlineSource = selected,
+                selectedOnlineCategory = OnlineMovieCategory.LATEST,
+                isOnlineSearchMode = false,
+                onlineQuery = ""
+            )
+        }
+        loadOnlineSourceData(forceRefreshCategories = true)
     }
 
     // ==================== LIBVIO 云盘 ====================
@@ -289,7 +743,33 @@ class MovieViewModel : ViewModel() {
     }
 
     fun selectSource(source: MagnetSourceId) {
-        _uiState.update { it.copy(selectedSource = source) }
+        if (source.isAdult && !_uiState.value.allowAdultSources) {
+            searchRepo.setAllowAdultSources(true)
+            _uiState.update { it.copy(allowAdultSources = true, selectedSource = source) }
+        } else {
+            _uiState.update { it.copy(selectedSource = source) }
+        }
+        if (_uiState.value.query.isNotBlank()) {
+            search()
+        }
+    }
+
+    fun syncAllowAdultSources() {
+        val allow = searchRepo.isAllowAdultSources()
+        onlineMovieRepo.clearCategoryCache()
+        _uiState.update { cur ->
+            val adjustedSource = if (!allow && cur.selectedSource.isAdult) {
+                MagnetSourceId.ALL
+            } else {
+                cur.selectedSource
+            }
+            cur.copy(
+                allowAdultSources = allow,
+                selectedSource = adjustedSource,
+                selectedOnlineCategory = OnlineMovieCategory.LATEST
+            )
+        }
+        loadOnlineSourceData(forceRefreshCategories = true)
         if (_uiState.value.query.isNotBlank()) {
             search()
         }
@@ -302,6 +782,7 @@ class MovieViewModel : ViewModel() {
             return
         }
         val source = _uiState.value.selectedSource
+        val allowAdult = _uiState.value.allowAdultSources
         _uiState.update {
             it.copy(
                 activeTab = MovieSubTab.SEARCH,
@@ -311,14 +792,14 @@ class MovieViewModel : ViewModel() {
             )
         }
         viewModelScope.launch {
-            runCatching { searchRepo.search(keyword, source) }
+            runCatching { searchRepo.search(keyword, source, allowAdult) }
                 .onSuccess { list ->
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             results = list,
                             errorMessage = if (list.isEmpty()) {
-                                "未搜索到磁力资源，可尝试英文片名或切换 BitSearch / ApiBay / YTS / BT4G"
+                                "未搜索到磁力资源，可尝试英文/日文片名或切换 Knaben / Nyaa / 蜜柑计划 / 动漫花园 / APIBay / ACG.RIP"
                             } else null
                         )
                     }
@@ -391,7 +872,8 @@ class MovieViewModel : ViewModel() {
     }
 
     fun exportTaskToDownloads(infoHash: String) {
-        _uiState.update { it.copy(toastMessage = "正在导出视频到系统 Download/MediaPlus...") }
+        val targetPath = torrentEngine.getExportDisplayPath()
+        _uiState.update { it.copy(toastMessage = "正在导出视频到 $targetPath...") }
         viewModelScope.launch {
             torrentEngine.exportVideoToPublicDownloads(infoHash)
                 .onSuccess { dest ->

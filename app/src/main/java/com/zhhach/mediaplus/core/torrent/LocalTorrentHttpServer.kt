@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 /**
- * Embedded HTTP/1.1 range server on 127.0.0.1 that bridges libtorrent4j downloads
- * to Media3 ExoPlayer for true sequential torrent streaming (边下边播).
+ * Embedded HTTP/1.1 range server on 0.0.0.0 that bridges libtorrent4j downloads
+ * and local video files to Media3 ExoPlayer and LAN DLNA TVs for streaming (边下边播 / 投屏).
  *
  * Intentionally stores ONLY pure JVM metadata (no native SWIG TorrentHandle / TorrentInfo
  * pointers) to avoid use-after-free SIGSEGV crashes when libtorrent alerts are recycled.
@@ -52,6 +52,7 @@ class LocalTorrentHttpServer {
     }
 
     private val targets = ConcurrentHashMap<String, StreamTarget>()
+    private val localFiles = ConcurrentHashMap<String, File>()
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
@@ -63,7 +64,8 @@ class LocalTorrentHttpServer {
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        // Bind to 0.0.0.0 so DLNA smart TVs on the same Wi-Fi LAN can stream BT & local videos
+        val socket = ServerSocket(0, 16, InetAddress.getByName("0.0.0.0"))
         serverSocket = socket
         port = socket.localPort
         acceptThread = Thread({
@@ -89,6 +91,14 @@ class LocalTorrentHttpServer {
         return "http://127.0.0.1:$port/stream/${target.infoHash.lowercase()}"
     }
 
+    fun registerLocalFile(file: File): String {
+        if (!running.get()) start()
+        val ext = file.extension.lowercase().takeIf { it.isNotBlank() } ?: "mp4"
+        val key = "${file.absolutePath.hashCode().toUInt().toString(16)}.$ext"
+        localFiles[key] = file
+        return "http://127.0.0.1:$port/file/$key"
+    }
+
     fun unregisterTarget(infoHash: String) {
         targets.remove(infoHash.lowercase())
     }
@@ -98,6 +108,7 @@ class LocalTorrentHttpServer {
         runCatching { serverSocket?.close() }
         serverSocket = null
         targets.clear()
+        localFiles.clear()
     }
 
     private fun handleClient(socket: Socket) {
@@ -119,9 +130,20 @@ class LocalTorrentHttpServer {
                 }
             }
 
+            val out = sock.getOutputStream()
+            if (rawPath.startsWith("/file/")) {
+                val key = rawPath.removePrefix("/file/")
+                val localFile = localFiles[key]
+                if (localFile == null || !localFile.exists() || !localFile.isFile) {
+                    writeSimpleResponse(out, "404 Not Found", "Local media file not found")
+                    return
+                }
+                serveStaticFile(localFile, method, rangeHeader, out)
+                return
+            }
+
             val hash = rawPath.removePrefix("/stream/").lowercase()
             val target = targets[hash]
-            val out = sock.getOutputStream()
             if (target == null || !target.bridge.isTorrentValid(hash)) {
                 writeSimpleResponse(out, "404 Not Found", "Stream not ready")
                 return
@@ -171,6 +193,7 @@ class LocalTorrentHttpServer {
                 append("$statusLine\r\n")
                 append("Content-Type: $mimeType\r\n")
                 append("Accept-Ranges: bytes\r\n")
+                append("transferMode.dlna.org: Streaming\r\n")
                 append("Content-Length: $contentLength\r\n")
                 if (isPartial) {
                     append("Content-Range: bytes $rangeStart-$rangeEnd/$totalLength\r\n")
@@ -183,6 +206,87 @@ class LocalTorrentHttpServer {
             if (method == "HEAD") return
 
             streamRange(target, rangeStart, rangeEnd, out)
+        }
+    }
+
+    private fun serveStaticFile(
+        file: File,
+        method: String,
+        rangeHeader: String?,
+        out: OutputStream
+    ) {
+        val totalLength = file.length()
+        if (totalLength <= 0L) {
+            writeSimpleResponse(out, "404 Not Found", "Empty media file")
+            return
+        }
+
+        var rangeStart = 0L
+        var rangeEnd = totalLength - 1L
+        var isPartial = false
+
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            isPartial = true
+            val spec = rangeHeader.removePrefix("bytes=").substringBefore(",")
+            val bounds = spec.split("-")
+            val startStr = bounds.getOrNull(0)?.trim().orEmpty()
+            val endStr = bounds.getOrNull(1)?.trim().orEmpty()
+            if (startStr.isNotEmpty()) {
+                rangeStart = startStr.toLongOrNull() ?: 0L
+                rangeEnd = endStr.toLongOrNull()?.coerceAtMost(totalLength - 1L) ?: (totalLength - 1L)
+            } else if (endStr.isNotEmpty()) {
+                val suffixLen = endStr.toLongOrNull() ?: 0L
+                rangeStart = (totalLength - suffixLen).coerceAtLeast(0L)
+                rangeEnd = totalLength - 1L
+            }
+        }
+
+        if (rangeStart >= totalLength || rangeStart > rangeEnd) {
+            val header = buildString {
+                append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                append("Content-Range: bytes */$totalLength\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(header.toByteArray())
+            out.flush()
+            return
+        }
+
+        val contentLength = rangeEnd - rangeStart + 1L
+        val mimeType = guessMimeType(file.name)
+        val statusLine = if (isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+        val headers = buildString {
+            append("$statusLine\r\n")
+            append("Content-Type: $mimeType\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            append("transferMode.dlna.org: Streaming\r\n")
+            append("Content-Length: $contentLength\r\n")
+            if (isPartial) {
+                append("Content-Range: bytes $rangeStart-$rangeEnd/$totalLength\r\n")
+            }
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(headers.toByteArray())
+        out.flush()
+
+        if (method == "HEAD") return
+
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(rangeStart)
+            val buffer = ByteArray(64 * 1024)
+            var remaining = contentLength
+            while (remaining > 0L && running.get()) {
+                val toRead = min(remaining, buffer.size.toLong()).toInt()
+                val read = raf.read(buffer, 0, toRead)
+                if (read <= 0) break
+                try {
+                    out.write(buffer, 0, read)
+                } catch (_: Exception) {
+                    break
+                }
+                remaining -= read
+            }
+            runCatching { out.flush() }
         }
     }
 

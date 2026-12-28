@@ -1,5 +1,7 @@
 package com.zhhach.mediaplus.feature.music.ui
 
+import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,10 +19,19 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -43,25 +54,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.MediaPlusApp
+import com.zhhach.mediaplus.core.player.AudioPlayMode
 import com.zhhach.mediaplus.core.player.AudioPlaybackState
 import com.zhhach.mediaplus.core.util.FormatUtil
+
+fun AudioPlayMode.icon(): ImageVector = when (this) {
+    AudioPlayMode.SEQUENTIAL -> Icons.AutoMirrored.Rounded.PlaylistPlay
+    AudioPlayMode.REPEAT_ALL -> Icons.Rounded.Repeat
+    AudioPlayMode.REPEAT_ONE -> Icons.Rounded.RepeatOne
+    AudioPlayMode.SHUFFLE -> Icons.Rounded.Shuffle
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MiniAudioPlayerBar(
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val audioManager = MediaPlusApp.getInstance().audioPlayerManager
     val state by audioManager.state.collectAsState()
     val song = state.currentSong ?: return
     var showFullSheet by remember { mutableStateOf(false) }
+    var showQueueSheet by remember { mutableStateOf(false) }
 
     val progress = if (state.durationMs > 0L) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -80,18 +103,15 @@ fun MiniAudioPlayerBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AsyncImage(
-                    model = song.picUrl,
+                TrackArtwork(
+                    picUrl = song.picUrl,
                     contentDescription = song.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                    sizeDp = 42
                 )
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = song.name,
@@ -100,32 +120,84 @@ fun MiniAudioPlayerBar(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = state.error ?: song.artist.ifBlank { "正在试听" },
+                        text = state.error ?: buildString {
+                            append(song.artist.ifBlank { "正在播放" })
+                            if (state.queue.size > 1) {
+                                append(" · ${state.playMode.label}")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (state.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (state.isBuffering) {
-                    CircularProgressIndicator(
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp)
-                            .size(22.dp),
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    IconButton(onClick = { audioManager.togglePlayPause() }) {
+
+                if (state.queue.size > 1) {
+                    IconButton(
+                        onClick = { audioManager.skipToPrevious() },
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
-                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (state.isPlaying) "暂停" else "播放"
+                            imageVector = Icons.Rounded.SkipPrevious,
+                            contentDescription = "上一首",
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
-                IconButton(onClick = { audioManager.stopAndClear() }) {
+
+                if (state.isBuffering) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .size(20.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    IconButton(
+                        onClick = { audioManager.togglePlayPause() },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (state.isPlaying) "暂停" else "播放",
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                if (state.queue.size > 1) {
+                    IconButton(
+                        onClick = { audioManager.skipToNext(userInitiated = true) },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipNext,
+                            contentDescription = "下一首",
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = { showQueueSheet = true },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                        contentDescription = "当前播放队列",
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = { audioManager.stopAndClear() },
+                    modifier = Modifier.size(34.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭播放器"
+                        contentDescription = "关闭播放器",
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -146,7 +218,68 @@ fun MiniAudioPlayerBar(
             FullAudioPlayerContent(
                 state = state,
                 onTogglePlay = { audioManager.togglePlayPause() },
+                onPrevious = { audioManager.skipToPrevious() },
+                onNext = { audioManager.skipToNext(userInitiated = true) },
+                onCycleMode = {
+                    val next = audioManager.cyclePlayMode()
+                    Toast.makeText(context, "播放模式：${next.label}", Toast.LENGTH_SHORT).show()
+                },
+                onOpenQueue = { showQueueSheet = true },
                 onSeek = { audioManager.seekTo(it) }
+            )
+        }
+    }
+
+    if (showQueueSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showQueueSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            PlaybackQueueSheetContent(
+                state = state,
+                onCycleMode = {
+                    val next = audioManager.cyclePlayMode()
+                    Toast.makeText(context, "播放模式：${next.label}", Toast.LENGTH_SHORT).show()
+                },
+                onSelectIndex = { idx ->
+                    audioManager.playQueueIndex(idx)
+                },
+                onRemoveIndex = { idx ->
+                    audioManager.removeFromQueue(idx)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrackArtwork(
+    picUrl: String,
+    contentDescription: String,
+    sizeDp: Int
+) {
+    if (picUrl.isNotBlank()) {
+        AsyncImage(
+            model = picUrl,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(RoundedCornerShape(10.dp))
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size((sizeDp * 0.52f).dp)
             )
         }
     }
@@ -156,6 +289,10 @@ fun MiniAudioPlayerBar(
 private fun FullAudioPlayerContent(
     state: AudioPlaybackState,
     onTogglePlay: () -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onCycleMode: () -> Unit,
+    onOpenQueue: () -> Unit,
     onSeek: (Long) -> Unit
 ) {
     val song = state.currentSong ?: return
@@ -181,13 +318,10 @@ private fun FullAudioPlayerContent(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AsyncImage(
-                model = song.picUrl,
+            TrackArtwork(
+                picUrl = song.picUrl,
                 contentDescription = song.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(72.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                sizeDp = 72
             )
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -205,6 +339,14 @@ private fun FullAudioPlayerContent(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (state.queue.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "${state.queueTitle.ifBlank { "当前队列" }} · ${(state.currentIndex + 1).coerceAtLeast(1)}/${state.queue.size} · ${state.playMode.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
 
@@ -216,10 +358,15 @@ private fun FullAudioPlayerContent(
             tonalElevation = 1.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 180.dp, max = 260.dp)
+                .heightIn(min = 180.dp, max = 250.dp)
         ) {
             if (state.lyrics.isEmpty()) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth().height(180.dp)) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
                             imageVector = Icons.Rounded.MusicNote,
@@ -278,15 +425,163 @@ private fun FullAudioPlayerContent(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        FilledIconButton(
-            onClick = onTogglePlay,
-            modifier = Modifier.size(56.dp)
+        // Full playback controls row: Mode | Prev | Play/Pause | Next | Queue
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            Icon(
-                imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (state.isPlaying) "暂停" else "播放",
-                modifier = Modifier.size(30.dp)
+            IconButton(onClick = onCycleMode) {
+                Icon(
+                    imageVector = state.playMode.icon(),
+                    contentDescription = state.playMode.label,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+            IconButton(
+                onClick = onPrevious,
+                enabled = state.queue.isNotEmpty()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipPrevious,
+                    contentDescription = "上一首",
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+            FilledIconButton(
+                onClick = onTogglePlay,
+                modifier = Modifier.size(56.dp)
+            ) {
+                Icon(
+                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (state.isPlaying) "暂停" else "播放",
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+            IconButton(
+                onClick = onNext,
+                enabled = state.queue.isNotEmpty()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipNext,
+                    contentDescription = "下一首",
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+            IconButton(onClick = onOpenQueue) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                    contentDescription = "播放队列"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaybackQueueSheetContent(
+    state: AudioPlaybackState,
+    onCycleMode: () -> Unit,
+    onSelectIndex: (Int) -> Unit,
+    onRemoveIndex: (Int) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = state.queueTitle.ifBlank { "当前播放队列" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "共 ${state.queue.size} 首",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            AssistChip(
+                onClick = onCycleMode,
+                leadingIcon = {
+                    Icon(
+                        imageVector = state.playMode.icon(),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                label = { Text(state.playMode.label) }
             )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            itemsIndexed(state.queue, key = { idx, t -> "${idx}_${t.id}" }) { index, track ->
+                val isCurrent = index == state.currentIndex
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    tonalElevation = if (isCurrent) 4.dp else 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectIndex(index) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isCurrent) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = track.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = track.artist.ifBlank { if (track.isLocal) "本地音乐" else "未知歌手" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = { onRemoveIndex(index) },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "移出队列",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

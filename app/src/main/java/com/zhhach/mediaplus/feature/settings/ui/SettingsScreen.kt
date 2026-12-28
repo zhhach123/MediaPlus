@@ -1,19 +1,13 @@
 package com.zhhach.mediaplus.feature.settings.ui
 
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.widget.Toast
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,22 +21,28 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Feedback
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -51,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,21 +63,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import com.zhhach.mediaplus.MediaPlusApp
-import com.zhhach.mediaplus.R
 import com.zhhach.mediaplus.core.download.AppDownloadManager
 import com.zhhach.mediaplus.core.download.PublicDownloadRoot
+import com.zhhach.mediaplus.core.player.M3u8AdFilterPrefs
 import com.zhhach.mediaplus.core.torrent.TorrentEngine
 import com.zhhach.mediaplus.core.torrent.TorrentStorageLocation
 import com.zhhach.mediaplus.core.util.FormatUtil
@@ -96,6 +92,8 @@ private const val FEEDBACK_EMAIL = "zhhach921007@gmail.com"
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
+    onOnlineMovieSourceChanged: () -> Unit,
+    onAllowAdultChanged: () -> Unit,
     onLibvioDomainChanged: () -> Unit,
     onAnimeDomainChanged: () -> Unit,
     modifier: Modifier = Modifier
@@ -103,7 +101,10 @@ fun SettingsScreen(
     val context = LocalContext.current
     val app = remember { MediaPlusApp.getInstance() }
     val downloadManager = app.appDownloadManager
+    val videoCacheManager = app.videoCacheDownloadManager
     val torrentEngine = app.torrentEngine
+    val magnetSearchRepo = app.magnetSearchRepository
+    val onlineMovieRepo = app.onlineMovieRepository
     val libvioRepo = app.libvioRepository
     val animeRepo = app.animeRepository
     val musicRepo = app.musicRepository
@@ -113,9 +114,62 @@ fun SettingsScreen(
     // Trigger recomposition whenever a setting is modified
     var refreshTick by remember { mutableIntStateOf(0) }
 
+    val musicFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            downloadManager.setCustomFolderUri(uri)
+            refreshTick++
+            Toast.makeText(
+                context,
+                "已设置音乐下载目录：${AppDownloadManager.formatTreeUriDisplayPath(uri)}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val torrentExportFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            torrentEngine.setCustomExportTreeUri(uri)
+            refreshTick++
+            Toast.makeText(
+                context,
+                "已设置 BT 导出目录：${AppDownloadManager.formatTreeUriDisplayPath(uri)}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val videoFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            videoCacheManager.setCustomFolderUri(uri)
+            refreshTick++
+            Toast.makeText(
+                context,
+                "已设置在线视频离线缓存目录：${AppDownloadManager.formatTreeUriDisplayPath(uri)}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     val (versionName, versionCode) = remember { updateManager.getCurrentVersionInfo() }
     val musicDownloadPath = remember(refreshTick) { downloadManager.getMusicDownloadDisplayPath() }
-    val torrentSavePath = remember(refreshTick) { torrentEngine.getSaveRootDir().absolutePath }
+    val hasCustomMusicFolder = remember(refreshTick) { downloadManager.hasCustomFolder() }
+    val videoCachePath = remember(refreshTick) { videoCacheManager.getDisplayPath() }
+    val hasCustomVideoFolder = remember(refreshTick) { videoCacheManager.hasCustomFolder() }
+    val useVideoSdCard = remember(refreshTick) { videoCacheManager.isUseSdCardAppStorage() }
+    val torrentSavePath = remember(refreshTick) { torrentEngine.getSaveDisplayPath() }
+    val torrentExportPath = remember(refreshTick) { torrentEngine.getExportDisplayPath() }
+    val hasCustomTorrentExport = remember(refreshTick) { torrentEngine.hasCustomExportFolder() }
+    val sdCardInfo = remember(refreshTick) { torrentEngine.getSdCardStorageInfo() }
+    var allowAdultSources by remember { mutableStateOf(magnetSearchRepo.isAllowAdultSources()) }
+    var m3u8AdFilterEnabled by remember { mutableStateOf(M3u8AdFilterPrefs.isEnabled(context)) }
+    val customOnlineMovieUrl = remember(refreshTick) { onlineMovieRepo.getCustomApiUrl() }
+    val customOnlineMovieName = remember(refreshTick) { onlineMovieRepo.getCustomSourceName() }
     val libvioDomain = remember(refreshTick) { libvioRepo.getBaseUrl() }
     val musicDomain = remember(refreshTick) { musicRepo.getBaseUrl() }
     val animeDomains = remember(refreshTick) {
@@ -124,12 +178,13 @@ fun SettingsScreen(
     var cacheSizeBytes by remember(refreshTick) { mutableStateOf(calculateCacheSize(context.cacheDir)) }
 
     var showMusicPathDialog by remember { mutableStateOf(false) }
+    var showVideoCachePathDialog by remember { mutableStateOf(false) }
     var showTorrentPathDialog by remember { mutableStateOf(false) }
+    var showOnlineMovieSourceDialog by remember { mutableStateOf(false) }
     var showLibvioDomainDialog by remember { mutableStateOf(false) }
     var showMusicDomainDialog by remember { mutableStateOf(false) }
     var editingAnimeSource by remember { mutableStateOf<AnimeSourceId?>(null) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
-    var showDonateDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier
@@ -165,9 +220,20 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
                 SettingsRowItem(
-                    icon = Icons.Rounded.Folder,
-                    title = "磁力 / BT 视频保存路径",
-                    subtitle = torrentSavePath,
+                    icon = Icons.Rounded.SdStorage,
+                    title = "在线影视 / 动漫离线缓存路径",
+                    subtitle = videoCachePath,
+                    onClick = { showVideoCachePathDialog = true }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+                SettingsRowItem(
+                    icon = Icons.Rounded.SdStorage,
+                    title = "磁力 / BT 视频保存与导出路径",
+                    subtitle = if (hasCustomTorrentExport) {
+                        "下载: $torrentSavePath\n导出: $torrentExportPath"
+                    } else {
+                        torrentSavePath
+                    },
                     onClick = { showTorrentPathDialog = true }
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
@@ -191,7 +257,51 @@ fun SettingsScreen(
 
         // ==================== 2. 影视与音乐接口域名 ====================
         item {
-            SettingsSectionCard(title = "影视与音乐资源域名") {
+            SettingsSectionCard(title = "影视与音乐资源设置") {
+                SettingsSwitchRowItem(
+                    icon = Icons.Rounded.Shield,
+                    title = "允许成人源",
+                    subtitle = "默认开启；开启后启用 Sukebei Nyaa 磁力源及影视全部分类，关闭后自动过滤",
+                    checked = allowAdultSources,
+                    onCheckedChange = { enabled ->
+                        allowAdultSources = enabled
+                        magnetSearchRepo.setAllowAdultSources(enabled)
+                        onAllowAdultChanged()
+                        Toast.makeText(
+                            context,
+                            if (enabled) "已开启成人源" else "已关闭成人源",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+                SettingsSwitchRowItem(
+                    icon = Icons.Rounded.Block,
+                    title = "M3U8 智能去广告",
+                    subtitle = "默认开启；自动剔除在线影视与动漫 M3U8 中的插播广告切片（播放与离线缓存均生效）",
+                    checked = m3u8AdFilterEnabled,
+                    onCheckedChange = { enabled ->
+                        m3u8AdFilterEnabled = enabled
+                        M3u8AdFilterPrefs.setEnabled(context, enabled)
+                        Toast.makeText(
+                            context,
+                            if (enabled) "已开启 M3U8 智能去广告" else "已关闭 M3U8 智能去广告",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+                SettingsRowItem(
+                    icon = Icons.Rounded.Movie,
+                    title = "在线影视自定义源 (MacCMS JSON)",
+                    subtitle = if (customOnlineMovieUrl.isNotBlank()) {
+                        "$customOnlineMovieName · $customOnlineMovieUrl"
+                    } else {
+                        "默认爱看机器人（多线聚合）+ 7 个直连 M3U8 影视源（含红牛/金鹰/魔都等），点此可添加自定义源"
+                    },
+                    onClick = { showOnlineMovieSourceDialog = true }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
                 SettingsRowItem(
                     icon = Icons.Rounded.Movie,
                     title = "LIBVIO 影视云盘域名",
@@ -243,21 +353,14 @@ fun SettingsScreen(
             }
         }
 
-        // ==================== 4. 反馈与支持 ====================
+        // ==================== 4. 反馈与项目 ====================
         item {
-            SettingsSectionCard(title = "反馈与支持") {
+            SettingsSectionCard(title = "反馈与项目") {
                 SettingsRowItem(
                     icon = Icons.Rounded.Feedback,
                     title = "意见反馈",
                     subtitle = "提交 Bug / 功能建议到 GitHub Issues 或发送邮件",
                     onClick = { showFeedbackDialog = true }
-                )
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
-                SettingsRowItem(
-                    icon = Icons.Rounded.Favorite,
-                    title = "请作者喝杯咖啡",
-                    subtitle = "微信扫码赞赏支持 MediaPlus 持续维护",
-                    onClick = { showDonateDialog = true }
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
                 SettingsRowItem(
@@ -292,17 +395,97 @@ fun SettingsScreen(
             onDismissRequest = { showMusicPathDialog = false },
             title = { Text("音乐与歌词下载路径") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
-                        text = "选择系统公共根目录及子文件夹名称：",
+                        text = "自定义文件夹 / 外置 SD 卡（推荐）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (hasCustomMusicFolder) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        Icons.Rounded.SdStorage,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "已启用自定义下载路径",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                                Text(
+                                    text = musicDownloadPath,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                TextButton(
+                                    onClick = {
+                                        downloadManager.clearCustomFolderUri()
+                                        refreshTick++
+                                        Toast.makeText(context, "已切回系统默认公共目录", Toast.LENGTH_SHORT).show()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Text("切回系统 Download / Music 目录")
+                                }
+                            }
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                musicFolderPickerLauncher.launch(downloadManager.getCustomFolderUri())
+                            }.onFailure {
+                                Toast.makeText(context, "无法打开系统文件选择器：${it.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (hasCustomMusicFolder) "重新选择文件夹 / SD 卡" else "选择自定义文件夹 / SD 卡")
+                    }
+                    Text(
+                        text = "支持内部存储任意文件夹及外置 SD 卡。打开系统选择器后，点击左上角「≡」菜单即可切换到 SD 卡，选好目录后点击「使用此文件夹」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "或使用系统公共目录：",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PublicDownloadRoot.entries.forEach { root ->
                             FilterChip(
-                                selected = selectedRoot == root,
-                                onClick = { selectedRoot = root },
+                                selected = !hasCustomMusicFolder && selectedRoot == root,
+                                onClick = {
+                                    if (hasCustomMusicFolder) {
+                                        downloadManager.clearCustomFolderUri()
+                                        refreshTick++
+                                    }
+                                    selectedRoot = root
+                                },
                                 label = { Text(root.label) }
                             )
                         }
@@ -312,35 +495,168 @@ fun SettingsScreen(
                         onValueChange = { subDirInput = it },
                         label = { Text("子文件夹名称") },
                         placeholder = { Text(AppDownloadManager.DEFAULT_SUBDIR) },
+                        enabled = !hasCustomMusicFolder,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Text(
-                        text = "预览: 内部存储/${selectedRoot.envDir}/${subDirInput.trim().ifBlank { AppDownloadManager.DEFAULT_SUBDIR }}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    if (!hasCustomMusicFolder) {
+                        Text(
+                            text = "预览: 内部存储/${selectedRoot.envDir}/${subDirInput.trim().ifBlank { AppDownloadManager.DEFAULT_SUBDIR }}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        downloadManager.updateMusicDownloadLocation(selectedRoot, subDirInput)
+                        if (!hasCustomMusicFolder) {
+                            downloadManager.updateMusicDownloadLocation(selectedRoot, subDirInput)
+                            Toast.makeText(context, "已保存音乐下载路径", Toast.LENGTH_SHORT).show()
+                        }
                         showMusicPathDialog = false
                         refreshTick++
-                        Toast.makeText(context, "已保存音乐下载路径", Toast.LENGTH_SHORT).show()
                     }
-                ) { Text("保存") }
+                ) { Text(if (hasCustomMusicFolder) "完成" else "保存") }
             },
             dismissButton = {
                 TextButton(
                     onClick = {
+                        downloadManager.clearCustomFolderUri()
                         downloadManager.updateMusicDownloadLocation(
                             PublicDownloadRoot.DOWNLOADS,
                             AppDownloadManager.DEFAULT_SUBDIR
                         )
                         showMusicPathDialog = false
                         refreshTick++
+                        Toast.makeText(context, "已恢复默认下载路径", Toast.LENGTH_SHORT).show()
+                    }
+                ) { Text("恢复默认") }
+            }
+        )
+    }
+
+    // ==================== 弹窗：在线影视 / 动漫离线缓存路径 ====================
+    if (showVideoCachePathDialog) {
+        AlertDialog(
+            onDismissRequest = { showVideoCachePathDialog = false },
+            title = { Text("在线影视 / 动漫离线缓存路径") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "当前缓存目录",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.SdStorage,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = when {
+                                        hasCustomVideoFolder -> "自定义目录 / 外置 SD 卡 (SAF)"
+                                        useVideoSdCard -> "外置 SD 卡应用专属目录"
+                                        else -> "默认系统公共下载目录"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                            Text(
+                                text = videoCachePath,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                videoFolderPickerLauncher.launch(videoCacheManager.getCustomFolderUri())
+                            }.onFailure {
+                                Toast.makeText(context, "无法打开系统文件选择器：${it.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (hasCustomVideoFolder) "重新选择自定义文件夹 / SD 卡" else "选择自定义文件夹 / SD 卡")
+                    }
+                    Text(
+                        text = "在系统文件选择器中点击左上角「≡」可切换到外置 SD 卡任意文件夹。缓存的 M3U8 会自动去除插播广告并合并为单个可离线播放的视频文件。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "快捷预设存储位置：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = !hasCustomVideoFolder && !useVideoSdCard,
+                            onClick = {
+                                videoCacheManager.resetToDefaultStorage()
+                                refreshTick++
+                            },
+                            label = { Text("默认内部存储 (Download/MediaPlus/Videos)") }
+                        )
+                        FilterChip(
+                            selected = !hasCustomVideoFolder && useVideoSdCard,
+                            enabled = sdCardInfo != null,
+                            onClick = {
+                                videoCacheManager.setUseSdCardAppStorage(true)
+                                refreshTick++
+                            },
+                            label = {
+                                Text(
+                                    if (sdCardInfo != null) {
+                                        "外置 SD 卡专属目录 · ${sdCardInfo.volumeLabel} (${FormatUtil.formatFileSize(sdCardInfo.freeBytes)} 可用)"
+                                    } else {
+                                        "外置 SD 卡专属目录（未检测到已挂载 SD 卡）"
+                                    }
+                                )
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showVideoCachePathDialog = false }) {
+                    Text("完成")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        videoCacheManager.resetToDefaultStorage()
+                        refreshTick++
+                        showVideoCachePathDialog = false
+                        Toast.makeText(context, "已恢复默认视频缓存路径", Toast.LENGTH_SHORT).show()
                     }
                 ) { Text("恢复默认") }
             }
@@ -353,20 +669,41 @@ fun SettingsScreen(
         var subDirInput by remember { mutableStateOf(torrentEngine.getSubDirName()) }
         AlertDialog(
             onDismissRequest = { showTorrentPathDialog = false },
-            title = { Text("磁力 / BT 视频保存路径") },
+            title = { Text("磁力 / BT 视频保存与导出路径") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
-                        text = "新添加的磁力下载与边下边播任务将保存到所选目录。推荐使用「应用内部高速存储」，可避开 Android 15/16 外部 FUSE 文件系统闪退，下载完成后可在 BT 任务中一键导出到系统 Download 目录。",
+                        text = "1. BT 任务下载存储位置",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "新添加的磁力下载与边下边播任务将保存到所选存储。支持直接写入外置 SD 卡应用专属目录（大容量且免权限）；内部高速存储可避开 Android 15/16 FUSE 限制。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         TorrentStorageLocation.entries.forEach { loc ->
+                            val isSdOption = loc.useSdCard
+                            val enabled = !isSdOption || sdCardInfo != null
+                            val chipLabel = if (isSdOption) {
+                                if (sdCardInfo != null) {
+                                    "${sdCardInfo.volumeLabel} (${FormatUtil.formatFileSize(sdCardInfo.freeBytes)} 可用)"
+                                } else {
+                                    "外置 SD 卡存储 (未检测到已挂载 SD 卡)"
+                                }
+                            } else {
+                                loc.label
+                            }
                             FilterChip(
                                 selected = selectedLocation == loc,
+                                enabled = enabled,
                                 onClick = { selectedLocation = loc },
-                                label = { Text(loc.label) }
+                                label = { Text(chipLabel) }
                             )
                         }
                     }
@@ -377,6 +714,61 @@ fun SettingsScreen(
                         placeholder = { Text(TorrentEngine.DEFAULT_SUBDIR) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
+                    )
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "2. BT 视频导出目录（支持 SD 卡任意目录）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "当前导出目录：$torrentExportPath",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                runCatching {
+                                    torrentExportFolderPickerLauncher.launch(torrentEngine.getCustomExportTreeUri())
+                                }.onFailure {
+                                    Toast.makeText(context, "无法打开系统文件选择器：${it.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("选择导出目录 / SD 卡")
+                        }
+                        if (hasCustomTorrentExport) {
+                            TextButton(
+                                onClick = {
+                                    torrentEngine.clearCustomExportTreeUri()
+                                    refreshTick++
+                                    Toast.makeText(context, "已恢复默认导出目录", Toast.LENGTH_SHORT).show()
+                                }
+                            ) { Text("恢复默认") }
+                        }
+                    }
+                    Text(
+                        text = "在 BT 任务列表点击「导出」时，会将视频保存到该目录（可选外置 SD 卡任意文件夹）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             },
@@ -397,10 +789,74 @@ fun SettingsScreen(
                             TorrentStorageLocation.APP_INTERNAL_FILES,
                             TorrentEngine.DEFAULT_SUBDIR
                         )
+                        torrentEngine.clearCustomExportTreeUri()
                         showTorrentPathDialog = false
                         refreshTick++
+                        Toast.makeText(context, "已恢复默认 BT 路径", Toast.LENGTH_SHORT).show()
                     }
                 ) { Text("恢复默认") }
+            }
+        )
+    }
+
+    // ==================== 弹窗：在线影视自定义源 ====================
+    if (showOnlineMovieSourceDialog) {
+        var nameInput by remember { mutableStateOf(onlineMovieRepo.getCustomSourceName()) }
+        var urlInput by remember { mutableStateOf(onlineMovieRepo.getCustomApiUrl()) }
+        AlertDialog(
+            onDismissRequest = { showOnlineMovieSourceDialog = false },
+            title = { Text("在线影视自定义源") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "默认已内置爱看机器人（30+ 线路聚合）以及金鹰 / 魔都 / U酷 / 虎牙 / 豪华 / 爱奇艺源 6 个直连免登录 M3U8 源。你也可以额外填入任意标准苹果 CMS JSON 接口地址（以 /api.php/provide/vod/ 结尾）：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("源名称") },
+                        placeholder = { Text("自定义源") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        label = { Text("JSON 接口地址") },
+                        placeholder = { Text("https://example.com/api.php/provide/vod/") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = urlInput.isBlank() || urlInput.trim().startsWith("http"),
+                    onClick = {
+                        if (urlInput.isBlank()) {
+                            onlineMovieRepo.clearCustomSource()
+                            Toast.makeText(context, "已清除自定义影视源", Toast.LENGTH_SHORT).show()
+                        } else {
+                            onlineMovieRepo.setCustomSource(nameInput, urlInput)
+                            Toast.makeText(context, "已保存自定义影视源", Toast.LENGTH_SHORT).show()
+                        }
+                        showOnlineMovieSourceDialog = false
+                        refreshTick++
+                        onOnlineMovieSourceChanged()
+                    }
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        onlineMovieRepo.clearCustomSource()
+                        showOnlineMovieSourceDialog = false
+                        refreshTick++
+                        onOnlineMovieSourceChanged()
+                    }
+                ) { Text("清除自定义") }
             }
         )
     }
@@ -647,78 +1103,6 @@ fun SettingsScreen(
             }
         )
     }
-
-    // ==================== 弹窗：微信收款码打赏 ====================
-    if (showDonateDialog) {
-        AlertDialog(
-            onDismissRequest = { showDonateDialog = false },
-            title = { Text("感谢你的支持") },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "MediaPlus 为免费开源项目，如果对你有帮助，欢迎微信扫码请作者喝杯咖啡 ☕",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(220.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.White)
-                            .padding(10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Image(
-                            painter = painterResource(R.drawable.wechat_donate_qr),
-                            contentDescription = "微信赞赏收款码",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    Text(
-                        text = "可先保存收款码到相册，再打开微信扫一扫识别",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val saved = saveDonateQrToGallery(context)
-                            Toast.makeText(
-                                context,
-                                if (saved) "已保存收款码到系统相册，可在微信扫一扫中选取" else "保存失败，请截图后在微信扫码",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
-                ) {
-                    Text("保存到相册")
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            val launched = openWeChatScanner(context)
-                            if (!launched) {
-                                Toast.makeText(context, "未检测到微信，请先保存收款码后手动打开微信扫码", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    ) { Text("微信扫一扫") }
-                    TextButton(onClick = { showDonateDialog = false }) { Text("关闭") }
-                }
-            }
-        )
-    }
 }
 
 @Composable
@@ -752,6 +1136,51 @@ private fun SettingsSectionCard(
                 content()
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRowItem(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
     }
 }
 
@@ -817,62 +1246,5 @@ private fun openBrowserUrl(context: Context, url: String) {
         context.startActivity(intent)
     }.onFailure {
         Toast.makeText(context, "未找到可用的浏览器应用", Toast.LENGTH_SHORT).show()
-    }
-}
-
-private suspend fun saveDonateQrToGallery(context: Context): Boolean = withContext(Dispatchers.IO) {
-    runCatching {
-        val bitmap = BitmapFactory.decodeResource(context.resources, R.drawable.wechat_donate_qr)
-            ?: return@withContext false
-        val fileName = "MediaPlus_WeChat_Donate_${System.currentTimeMillis()}.png"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MediaPlus")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return@withContext false
-            resolver.openOutputStream(uri)?.use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            true
-        } else {
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "MediaPlus"
-            ).apply { if (!exists()) mkdirs() }
-            val file = File(dir, fileName)
-            file.outputStream().use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            true
-        }
-    }.getOrDefault(false)
-}
-
-private fun openWeChatScanner(context: Context): Boolean {
-    return runCatching {
-        val intent = Intent().apply {
-            setClassName("com.tencent.mm", "com.tencent.mm.ui.LauncherUI")
-            putExtra("LauncherUI.From.Scaner.Shortcut", true)
-            action = Intent.ACTION_VIEW
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        context.startActivity(intent)
-        true
-    }.getOrElse {
-        runCatching {
-            val launch = context.packageManager.getLaunchIntentForPackage("com.tencent.mm")
-                ?: return@getOrElse false
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(launch)
-            true
-        }.getOrDefault(false)
     }
 }

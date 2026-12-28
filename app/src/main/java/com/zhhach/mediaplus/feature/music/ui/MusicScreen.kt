@@ -1,10 +1,15 @@
 package com.zhhach.mediaplus.feature.music.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -78,6 +84,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.core.download.DownloadedMusicItem
@@ -85,6 +92,7 @@ import com.zhhach.mediaplus.core.download.MusicDownloadStatus
 import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.music.model.MusicPlatform
 import com.zhhach.mediaplus.feature.music.model.MusicSong
+import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -97,6 +105,60 @@ fun MusicScreen(
     val playbackState by viewModel.playbackState.collectAsState()
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+
+    val audioPermission = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+    }
+
+    var hasAudioPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val audioPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAudioPermission = granted
+        if (granted) {
+            viewModel.scanLocalMusic(showLoading = true)
+        } else {
+            Toast.makeText(context, "未授予音频读取权限，您仍可使用「手动导入」选择本地歌曲", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    // Request POST_NOTIFICATIONS on Android 13+ when entering Music tab so system notification
+    // media controls & foreground playback keep-alive bar display cleanly.
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notifGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!notifGranted) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    var pendingImportTargetPlaylistId by remember { mutableStateOf<String?>(null) }
+    val audioPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val targetPlaylistId = pendingImportTargetPlaylistId
+        pendingImportTargetPlaylistId = null
+        if (uris.isNotEmpty()) {
+            viewModel.importLocalFiles(uris, targetPlaylistId = targetPlaylistId)
+        }
+    }
 
     LaunchedEffect(state.toastMessage) {
         state.toastMessage?.let { msg ->
@@ -138,15 +200,21 @@ fun MusicScreen(
         val tabIndex = MusicSubTab.entries.indexOf(state.activeTab)
         SecondaryTabRow(selectedTabIndex = tabIndex) {
             MusicSubTab.entries.forEach { tab ->
-                val title = if (tab == MusicSubTab.DOWNLOADS && state.downloadedItems.isNotEmpty()) {
-                    "${tab.label} (${state.downloadedItems.size})"
-                } else {
-                    tab.label
+                val title = when (tab) {
+                    MusicSubTab.DOWNLOADS -> if (state.downloadedItems.isNotEmpty()) {
+                        "${tab.label}(${state.downloadedItems.size})"
+                    } else tab.label
+
+                    MusicSubTab.LOCAL -> if (state.localTracks.isNotEmpty()) {
+                        "${tab.label}(${state.localTracks.size})"
+                    } else tab.label
+
+                    else -> tab.label
                 }
                 Tab(
                     selected = state.activeTab == tab,
                     onClick = { viewModel.selectTab(tab) },
-                    text = { Text(title, maxLines = 1) }
+                    text = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 )
             }
         }
@@ -164,11 +232,64 @@ fun MusicScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
             when (state.activeTab) {
+                MusicSubTab.PLAYLISTS -> {
+                    MusicPlaylistsTab(
+                        playlists = state.playlists,
+                        selectedPlaylistId = state.selectedPlaylistId,
+                        playMode = playbackState.playMode,
+                        playingTrackId = if (playbackState.isPlaying) playbackState.currentTrack?.id else null,
+                        onCyclePlayMode = viewModel::cyclePlayMode,
+                        onOpenPlaylist = viewModel::openPlaylist,
+                        onCreatePlaylist = viewModel::createPlaylist,
+                        onRenamePlaylist = viewModel::renamePlaylist,
+                        onDeletePlaylist = viewModel::deletePlaylist,
+                        onPlayPlaylist = viewModel::playPlaylist,
+                        onRemoveTrack = viewModel::removeTrackFromPlaylist,
+                        onImportLocalToPlaylist = { playlistId ->
+                            pendingImportTargetPlaylistId = playlistId
+                            audioPickerLauncher.launch(arrayOf("audio/*"))
+                        },
+                        onGoToLocalTab = { viewModel.selectTab(MusicSubTab.LOCAL) }
+                    )
+                }
+
+                MusicSubTab.LOCAL -> {
+                    MusicLocalTab(
+                        localTracks = state.localTracks,
+                        filterQuery = state.localFilterQuery,
+                        isScanning = state.isLocalScanning,
+                        hasAudioPermission = hasAudioPermission,
+                        playMode = playbackState.playMode,
+                        playingTrackId = if (playbackState.isPlaying) playbackState.currentTrack?.id else null,
+                        onFilterChange = viewModel::onLocalFilterChange,
+                        onRequestPermission = { audioPermLauncher.launch(audioPermission) },
+                        onRescan = {
+                            if (hasAudioPermission) {
+                                viewModel.scanLocalMusic(showLoading = true)
+                            } else {
+                                audioPermLauncher.launch(audioPermission)
+                            }
+                        },
+                        onImportFiles = {
+                            pendingImportTargetPlaylistId = null
+                            audioPickerLauncher.launch(arrayOf("audio/*"))
+                        },
+                        onCyclePlayMode = viewModel::cyclePlayMode,
+                        onPlayTracks = { tracks, idx ->
+                            viewModel.playLocalTracks(tracks, idx, title = "本地音乐")
+                        },
+                        onAddToPlaylist = viewModel::requestAddToPlaylist
+                    )
+                }
+
                 MusicSubTab.SEARCH -> {
                     Column(modifier = Modifier.fillMaxSize()) {
-                        // Search input
                         OutlinedTextField(
                             value = state.query,
                             onValueChange = viewModel::onQueryChange,
@@ -211,7 +332,6 @@ fun MusicScreen(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        // Platform selector chips
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -227,8 +347,11 @@ fun MusicScreen(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        // Main list area
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
                             when {
                                 state.isLoading -> {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -326,6 +449,11 @@ fun MusicScreen(
                                                 song = song,
                                                 isPlayingCurrent = isCurrent && playbackState.isPlaying,
                                                 onPlay = { viewModel.previewSong(song) },
+                                                onAddToPlaylist = {
+                                                    viewModel.requestAddToPlaylist(
+                                                        listOf(PlaylistTrack.fromMusicSong(song))
+                                                    )
+                                                },
                                                 onDownload = { viewModel.openDownloadSheet(song) },
                                                 onArtistClick = { if (song.artist.isNotBlank()) viewModel.search(song.artist) },
                                                 onAlbumClick = { viewModel.openAlbum(song) }
@@ -363,12 +491,29 @@ fun MusicScreen(
                         isLoading = state.isDownloadsLoading,
                         downloadDirPath = state.downloadDirPath,
                         playingSongId = if (playbackState.isPlaying) playbackState.currentSong?.requestSongId else null,
+                        onPlayAll = viewModel::playAllDownloaded,
                         onPlay = viewModel::playDownloadedItem,
+                        onAddToPlaylist = { item ->
+                            if (item.status == MusicDownloadStatus.COMPLETED && item.playableUri.isNotBlank()) {
+                                viewModel.requestAddToPlaylist(listOf(PlaylistTrack.fromDownloadedItem(item)))
+                            }
+                        },
                         onDelete = viewModel::deleteDownloadedItem
                     )
                 }
             }
         }
+    }
+
+    // Add to Playlist picker dialog
+    state.pendingAddTracks?.let { pending ->
+        AddToPlaylistDialog(
+            playlists = state.playlists,
+            trackCount = pending.size,
+            onSelectPlaylist = viewModel::addPendingTracksToPlaylist,
+            onCreateAndAdd = viewModel::createPlaylistAndAddPending,
+            onDismiss = viewModel::dismissAddToPlaylist
+        )
     }
 
     // Quality Download Sheet
@@ -442,7 +587,11 @@ fun MusicScreen(
                         leadingContent = { Icon(Icons.Rounded.Lyrics, contentDescription = null) },
                         trailingContent = {
                             Badge(containerColor = MaterialTheme.colorScheme.tertiary) {
-                                Text("LRC", color = Color.White, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                Text(
+                                    "LRC",
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
                             }
                         }
                     )
@@ -540,35 +689,52 @@ private fun MusicDownloadsTab(
     isLoading: Boolean,
     downloadDirPath: String,
     playingSongId: String?,
+    onPlayAll: () -> Unit,
     onPlay: (DownloadedMusicItem) -> Unit,
+    onAddToPlaylist: (DownloadedMusicItem) -> Unit,
     onDelete: (DownloadedMusicItem) -> Unit
 ) {
     var pendingDelete by remember { mutableStateOf<DownloadedMusicItem?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-            modifier = Modifier.fillMaxWidth()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.weight(1f)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Folder,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "保存目录：$downloadDirPath",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "保存目录：$downloadDirPath",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (items.any { it.status == MusicDownloadStatus.COMPLETED }) {
+                OutlinedButton(
+                    onClick = onPlayAll,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text("全部播放", style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
 
@@ -704,6 +870,12 @@ private fun MusicDownloadsTab(
                                     }
 
                                     if (item.status == MusicDownloadStatus.COMPLETED) {
+                                        IconButton(onClick = { onAddToPlaylist(item) }) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                                                contentDescription = "添加到播放列表"
+                                            )
+                                        }
                                         IconButton(onClick = { onPlay(item) }) {
                                             Icon(
                                                 imageVector = if (isPlaying) Icons.Rounded.GraphicEq else Icons.Rounded.PlayArrow,
@@ -764,6 +936,7 @@ private fun MusicSongRow(
     song: MusicSong,
     isPlayingCurrent: Boolean,
     onPlay: () -> Unit,
+    onAddToPlaylist: () -> Unit,
     onDownload: () -> Unit,
     onArtistClick: () -> Unit,
     onAlbumClick: () -> Unit
@@ -834,7 +1007,19 @@ private fun MusicSongRow(
                 }
             }
             if (song.platform != "quark") {
-                IconButton(onClick = onPlay) {
+                IconButton(
+                    onClick = onAddToPlaylist,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        contentDescription = "加入播放列表"
+                    )
+                }
+                IconButton(
+                    onClick = onPlay,
+                    modifier = Modifier.size(38.dp)
+                ) {
                     Icon(
                         imageVector = if (isPlayingCurrent) Icons.Rounded.GraphicEq else Icons.Rounded.PlayArrow,
                         contentDescription = "试听",
@@ -842,7 +1027,10 @@ private fun MusicSongRow(
                     )
                 }
             }
-            IconButton(onClick = onDownload) {
+            IconButton(
+                onClick = onDownload,
+                modifier = Modifier.size(38.dp)
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Download,
                     contentDescription = "下载"

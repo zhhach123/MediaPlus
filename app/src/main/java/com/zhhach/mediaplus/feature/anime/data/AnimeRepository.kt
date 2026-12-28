@@ -7,8 +7,11 @@ import com.zhhach.mediaplus.core.util.WebViewSniffer
 import com.zhhach.mediaplus.feature.anime.data.sources.AgedmAnimeSource
 import com.zhhach.mediaplus.feature.anime.data.sources.CycanimeAnimeSource
 import com.zhhach.mediaplus.feature.anime.data.sources.GirigiriAnimeSource
+import com.zhhach.mediaplus.feature.anime.data.sources.JibiAnimeSource
+import com.zhhach.mediaplus.feature.anime.data.sources.MutefunAnimeSource
 import com.zhhach.mediaplus.feature.anime.data.sources.NtdmAnimeSource
 import com.zhhach.mediaplus.feature.anime.data.sources.SilisiliAnimeSource
+import com.zhhach.mediaplus.feature.anime.data.sources.XifanAnimeSource
 import com.zhhach.mediaplus.feature.anime.model.AnimeDetail
 import com.zhhach.mediaplus.feature.anime.model.AnimeEpisode
 import com.zhhach.mediaplus.feature.anime.model.AnimeFavorite
@@ -26,7 +29,8 @@ class AnimeRepository(appContext: Context) {
 
     companion object {
         private const val PREF_NAME = "anime_source_prefs"
-        private const val KEY_ACTIVE_SOURCE = "active_source"
+        // v2 switches existing installs to SILISILI as the default source
+        private const val KEY_ACTIVE_SOURCE = "active_source_v2"
         private const val KEY_DOMAIN_PREFIX = "domain_"
         private const val KEY_FAVORITES = "anime_favorites_json"
         private const val KEY_HISTORY = "anime_history_json"
@@ -42,9 +46,12 @@ class AnimeRepository(appContext: Context) {
     private val sniffer = WebViewSniffer(appContext)
 
     private val sources: Map<AnimeSourceId, AnimeSource> = mapOf(
+        AnimeSourceId.SILISILI to SilisiliAnimeSource(),
+        AnimeSourceId.XIFAN to XifanAnimeSource(),
+        AnimeSourceId.JIBI to JibiAnimeSource(),
+        AnimeSourceId.MUTEFUN to MutefunAnimeSource(sniffer),
         AnimeSourceId.GIRIGIRI to GirigiriAnimeSource(),
         AnimeSourceId.AGEDM to AgedmAnimeSource(sniffer),
-        AnimeSourceId.SILISILI to SilisiliAnimeSource(),
         AnimeSourceId.CYCANIME to CycanimeAnimeSource(sniffer),
         AnimeSourceId.NTDM to NtdmAnimeSource()
     ).also { map ->
@@ -66,8 +73,8 @@ class AnimeRepository(appContext: Context) {
         get() = sources.getValue(_activeSourceId.value)
 
     private fun loadSavedSourceId(): AnimeSourceId {
-        val savedName = prefs.getString(KEY_ACTIVE_SOURCE, AnimeSourceId.GIRIGIRI.name)
-        return AnimeSourceId.entries.firstOrNull { it.name == savedName } ?: AnimeSourceId.GIRIGIRI
+        val savedName = prefs.getString(KEY_ACTIVE_SOURCE, AnimeSourceId.SILISILI.name)
+        return AnimeSourceId.entries.firstOrNull { it.name == savedName } ?: AnimeSourceId.SILISILI
     }
 
     private fun loadFavorites(): List<AnimeFavorite> {

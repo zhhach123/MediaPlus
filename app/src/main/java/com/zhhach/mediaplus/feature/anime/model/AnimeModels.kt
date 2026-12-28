@@ -6,9 +6,12 @@ enum class AnimeSourceId(
     val displayName: String,
     val defaultDomain: String
 ) {
+    SILISILI("嘶哩嘶哩", "https://www.silisili.link"),
+    XIFAN("稀饭动漫", "https://supa.xifanacg.com"),
+    JIBI("叽哔动漫", "https://www.jibi.cc"),
+    MUTEFUN("MuteFun动漫", "https://www.mutefun.tv"),
     GIRIGIRI("Girigiri爱动漫", "https://ani.girigirilove.com"),
     AGEDM("AGE动漫", "https://www.agedm.io"),
-    SILISILI("嘶哩嘶哩", "https://www.silisili.link"),
     CYCANIME("次元城", "https://www.cycani.org"),
     NTDM("NT动漫", "https://www.ntdm8.com");
 }
@@ -55,7 +58,7 @@ data class AnimeFavorite(
     val addedAt: Long = System.currentTimeMillis()
 ) {
     fun resolveSource(): AnimeSourceId =
-        AnimeSourceId.entries.firstOrNull { it.name == sourceId } ?: AnimeSourceId.GIRIGIRI
+        AnimeSourceId.entries.firstOrNull { it.name == sourceId } ?: AnimeSourceId.SILISILI
 
     fun toAnimeItem(): AnimeItem = AnimeItem(
         title = title,
@@ -76,7 +79,7 @@ data class AnimeHistoryItem(
     val watchedAt: Long = System.currentTimeMillis()
 ) {
     fun resolveSource(): AnimeSourceId =
-        AnimeSourceId.entries.firstOrNull { it.name == sourceId } ?: AnimeSourceId.GIRIGIRI
+        AnimeSourceId.entries.firstOrNull { it.name == sourceId } ?: AnimeSourceId.SILISILI
 
     fun toAnimeItem(): AnimeItem = AnimeItem(
         title = title,

@@ -45,8 +45,8 @@ enum class MediaModule(
     val label: String,
     val icon: ImageVector
 ) {
-    ANIME("动漫", Icons.Rounded.LiveTv),
     MOVIE("影视", Icons.Rounded.Movie),
+    ANIME("动漫", Icons.Rounded.LiveTv),
     MUSIC("音乐", Icons.Rounded.MusicNote)
 }
 
@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun MediaPlusRoot() {
-    var activeModule by rememberSaveable { mutableStateOf(MediaModule.ANIME) }
+    var activeModule by rememberSaveable { mutableStateOf(MediaModule.MOVIE) }
     var activeVideoRequest by remember { mutableStateOf<VideoPlayRequest?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
 
@@ -94,6 +94,8 @@ private fun MediaPlusRoot() {
         Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
             SettingsScreen(
                 onBack = { showSettings = false },
+                onOnlineMovieSourceChanged = { movieViewModel.syncOnlineSourcesAndReload() },
+                onAllowAdultChanged = { movieViewModel.syncAllowAdultSources() },
                 onLibvioDomainChanged = { movieViewModel.syncLibvioDomainAndReload() },
                 onAnimeDomainChanged = { animeViewModel.loadHome() },
                 modifier = Modifier.padding(innerPadding)

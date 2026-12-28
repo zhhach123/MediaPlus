@@ -2,10 +2,16 @@ package com.zhhach.mediaplus.core.torrent
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.edit
+import androidx.core.net.toUri
+import com.zhhach.mediaplus.core.download.AppDownloadManager
 import com.zhhach.mediaplus.feature.movie.model.MagnetUtils
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
 import com.zhhach.mediaplus.feature.movie.model.TorrentTaskState
@@ -40,12 +46,21 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
+data class SdCardStorageInfo(
+    val rootDir: File,
+    val volumeLabel: String,
+    val freeBytes: Long,
+    val totalBytes: Long
+)
+
 enum class TorrentStorageLocation(
     val label: String,
     val envType: String?,
-    val useInternalStorage: Boolean = false
+    val useInternalStorage: Boolean = false,
+    val useSdCard: Boolean = false
 ) {
     APP_INTERNAL_FILES("应用内部高速存储 (默认 · 防闪退)", null, useInternalStorage = true),
+    SD_CARD_APP_FILES("外置 SD 卡存储 (大容量)", null, useInternalStorage = false, useSdCard = true),
     APP_EXTERNAL_TORRENTS("应用外部数据目录 (兼容模式)", null, useInternalStorage = false),
     APP_EXTERNAL_MOVIES("应用外部 Movies 目录", Environment.DIRECTORY_MOVIES, useInternalStorage = false),
     APP_EXTERNAL_DOWNLOADS("应用外部 Download 目录", Environment.DIRECTORY_DOWNLOADS, useInternalStorage = false)
@@ -67,6 +82,7 @@ class TorrentEngine(private val appContext: Context) {
         // v2 key migrates existing installs away from FUSE external storage to crash-free internal storage
         private const val KEY_STORAGE_LOCATION = "storage_location_v2"
         private const val KEY_SUBDIR = "subdir"
+        private const val KEY_CUSTOM_EXPORT_TREE_URI = "custom_export_tree_uri"
         const val DEFAULT_SUBDIR = "torrents"
     }
 
@@ -94,12 +110,93 @@ class TorrentEngine(private val appContext: Context) {
         }
     }
 
+    /**
+     * Detects a mounted removable SD card app-specific directory (directly writable by native
+     * libtorrent4j with zero extra runtime permissions on Android 9–17).
+     */
+    fun getSdCardStorageInfo(): SdCardStorageInfo? {
+        val externalDirs = runCatching { appContext.getExternalFilesDirs(null) }.getOrNull() ?: return null
+        val sdDir = externalDirs.drop(1).firstOrNull { dir ->
+            dir != null &&
+                runCatching {
+                    Environment.isExternalStorageRemovable(dir) &&
+                        Environment.getExternalStorageState(dir) == Environment.MEDIA_MOUNTED
+                }.getOrDefault(false)
+        } ?: externalDirs.drop(1).firstOrNull { dir ->
+            dir != null &&
+                runCatching { Environment.getExternalStorageState(dir) == Environment.MEDIA_MOUNTED }
+                    .getOrDefault(false)
+        } ?: return null
+
+        if (!sdDir.exists()) sdDir.mkdirs()
+        val (freeBytes, totalBytes) = runCatching {
+            val stat = StatFs(sdDir.absolutePath)
+            stat.availableBytes to stat.totalBytes
+        }.getOrDefault(0L to 0L)
+
+        val match = Regex("""^/storage/([^/]+)/""").find(sdDir.absolutePath)
+        val volId = match?.groupValues?.getOrNull(1).orEmpty()
+        val label = if (volId.isNotBlank() && !volId.equals("emulated", ignoreCase = true)) {
+            "SD卡 ($volId)"
+        } else {
+            "外置 SD 卡"
+        }
+        return SdCardStorageInfo(
+            rootDir = sdDir,
+            volumeLabel = label,
+            freeBytes = freeBytes,
+            totalBytes = totalBytes
+        )
+    }
+
+    fun getCustomExportTreeUri(): Uri? {
+        val raw = prefs.getString(KEY_CUSTOM_EXPORT_TREE_URI, null)?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        return runCatching { raw.toUri() }.getOrNull()
+    }
+
+    fun hasCustomExportFolder(): Boolean = getCustomExportTreeUri() != null
+
+    fun setCustomExportTreeUri(treeUri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
+        }
+        prefs.edit { putString(KEY_CUSTOM_EXPORT_TREE_URI, treeUri.toString()) }
+    }
+
+    fun clearCustomExportTreeUri() {
+        prefs.edit { remove(KEY_CUSTOM_EXPORT_TREE_URI) }
+    }
+
+    fun getExportDisplayPath(): String {
+        val customUri = getCustomExportTreeUri()
+        return if (customUri != null) {
+            AppDownloadManager.formatTreeUriDisplayPath(customUri)
+        } else {
+            "内部存储/Download/MediaPlus"
+        }
+    }
+
+    fun getSaveDisplayPath(): String {
+        val location = getStorageLocation()
+        if (location.useSdCard) {
+            val sdInfo = getSdCardStorageInfo()
+            return if (sdInfo != null) {
+                "${sdInfo.volumeLabel}/Android/data/${appContext.packageName}/files/${getSubDirName()}"
+            } else {
+                "外置 SD 卡 (未检测到挂载，临时回退至内部存储)"
+            }
+        }
+        return getSaveRootDir().absolutePath
+    }
+
     fun getSaveRootDir(): File {
         val location = getStorageLocation()
-        val baseDir = if (location.useInternalStorage) {
-            appContext.filesDir
-        } else {
-            appContext.getExternalFilesDir(location.envType) ?: appContext.filesDir
+        val baseDir = when {
+            location.useInternalStorage -> appContext.filesDir
+            location.useSdCard -> getSdCardStorageInfo()?.rootDir ?: appContext.filesDir
+            else -> appContext.getExternalFilesDir(location.envType) ?: appContext.filesDir
         }
         return File(baseDir, getSubDirName()).apply {
             if (!exists()) mkdirs()
@@ -109,6 +206,8 @@ class TorrentEngine(private val appContext: Context) {
     private val sessionManager = SessionManager()
     private val httpServer = LocalTorrentHttpServer()
     private val started = AtomicBoolean(false)
+
+    fun exposeLocalFileForCast(file: File): String = httpServer.registerLocalFile(file)
 
     private data class ActiveEntry(
         val infoHash: String,
@@ -344,8 +443,9 @@ class TorrentEngine(private val appContext: Context) {
     }
 
     /**
-     * Safely exports a completed torrent video file into public `Download/MediaPlus` via MediaStore
-     * without exposing libtorrent's native I/O directly to Android FUSE.
+     * Safely exports a completed torrent video file into either a user-selected custom SAF/SD-card
+     * directory or public `Download/MediaPlus` via MediaStore, without exposing libtorrent's native
+     * I/O directly to Android FUSE.
      */
     suspend fun exportVideoToPublicDownloads(infoHash: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -364,6 +464,26 @@ class TorrentEngine(private val appContext: Context) {
                 "avi" -> "video/x-msvideo"
                 "mov" -> "video/quicktime"
                 else -> "video/*"
+            }
+
+            val customTreeUri = getCustomExportTreeUri()
+            if (customTreeUri != null) {
+                val resolver = appContext.contentResolver
+                val parentDocId = DocumentsContract.getTreeDocumentId(customTreeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(customTreeUri, parentDocId)
+                val docUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, fileName)
+                    ?: error("无法在自定义目录/SD 卡中创建文件，请重新授权下载路径")
+                try {
+                    resolver.openOutputStream(docUri)?.use { out ->
+                        sourceFile.inputStream().use { input ->
+                            input.copyTo(out, bufferSize = 256 * 1024)
+                        }
+                    } ?: error("无法打开自定义目录输出流")
+                } catch (t: Throwable) {
+                    runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+                    throw t
+                }
+                return@runCatching "${AppDownloadManager.formatTreeUriDisplayPath(customTreeUri)}/$fileName"
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

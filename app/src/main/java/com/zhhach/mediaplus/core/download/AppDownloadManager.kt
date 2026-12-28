@@ -4,17 +4,26 @@ import android.app.DownloadManager
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.edit
 import androidx.core.net.toUri
+import com.zhhach.mediaplus.core.network.HttpClient
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.Request
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 enum class PublicDownloadRoot(val label: String, val envDir: String) {
     DOWNLOADS("Download 目录", Environment.DIRECTORY_DOWNLOADS),
@@ -53,18 +62,46 @@ data class DownloadedMusicItem(
     val playableUri: String = ""
 )
 
+private data class ActiveSafDownload(
+    val status: MusicDownloadStatus,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progress: Float = 0f,
+    val docUri: String = ""
+)
+
 class AppDownloadManager(private val appContext: Context) {
 
     companion object {
         private const val PREFS_NAME = "download_settings_prefs"
         private const val KEY_MUSIC_ROOT = "music_root"
         private const val KEY_MUSIC_SUBDIR = "music_subdir"
+        private const val KEY_CUSTOM_TREE_URI = "music_custom_tree_uri"
         private const val KEY_MUSIC_RECORDS = "downloaded_music_records_json"
         const val DEFAULT_SUBDIR = "MediaPlus"
         private val AUDIO_EXTENSIONS = setOf("flac", "mp3", "wav", "m4a", "aac", "ogg", "ape")
+
+        fun formatTreeUriDisplayPath(treeUri: Uri): String {
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
+                .getOrNull()
+                .orEmpty()
+            if (docId.isBlank()) return treeUri.toString()
+            val parts = docId.split(":", limit = 2)
+            val volume = parts.getOrNull(0).orEmpty()
+            val relPath = parts.getOrNull(1).orEmpty().trim('/')
+            val volumeLabel = when {
+                volume.equals("primary", ignoreCase = true) -> "内部存储"
+                volume.equals("home", ignoreCase = true) -> "内部存储/Documents"
+                volume.isNotBlank() -> "SD卡 ($volume)"
+                else -> "自定义目录"
+            }
+            return if (relPath.isBlank()) volumeLabel else "$volumeLabel/$relPath"
+        }
     }
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeSafDownloads = ConcurrentHashMap<String, ActiveSafDownload>()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -80,15 +117,43 @@ class AppDownloadManager(private val appContext: Context) {
         return sanitizeSubPath(raw).ifBlank { DEFAULT_SUBDIR }
     }
 
+    fun getCustomFolderUri(): Uri? {
+        val raw = prefs.getString(KEY_CUSTOM_TREE_URI, null)?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        return runCatching { raw.toUri() }.getOrNull()
+    }
+
+    fun hasCustomFolder(): Boolean = getCustomFolderUri() != null
+
+    /**
+     * Persists a user-selected SAF directory (supports both internal storage and removable SD card).
+     */
+    fun setCustomFolderUri(treeUri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
+        }
+        prefs.edit { putString(KEY_CUSTOM_TREE_URI, treeUri.toString()) }
+    }
+
+    fun clearCustomFolderUri() {
+        prefs.edit { remove(KEY_CUSTOM_TREE_URI) }
+    }
+
     fun updateMusicDownloadLocation(root: PublicDownloadRoot, subDir: String) {
         val cleanSub = sanitizeSubPath(subDir).ifBlank { DEFAULT_SUBDIR }
         prefs.edit {
             putString(KEY_MUSIC_ROOT, root.name)
             putString(KEY_MUSIC_SUBDIR, cleanSub)
+            remove(KEY_CUSTOM_TREE_URI)
         }
     }
 
     fun getMusicDownloadDisplayPath(): String {
+        val customUri = getCustomFolderUri()
+        if (customUri != null) {
+            return formatTreeUriDisplayPath(customUri)
+        }
         return "内部存储/${getMusicRoot().envDir}/${getMusicSubDir()}"
     }
 
@@ -103,6 +168,17 @@ class AppDownloadManager(private val appContext: Context) {
             .map { it.replace(Regex("""[:*?"<>|]"""), "").trim() }
             .filter { it.isNotBlank() && it != "." && it != ".." }
             .joinToString("/")
+    }
+
+    private fun guessAudioMimeType(extension: String): String {
+        return when (extension.lowercase()) {
+            "flac" -> "audio/flac"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "m4a", "aac" -> "audio/mp4"
+            "ogg" -> "audio/ogg"
+            else -> "audio/*"
+        }
     }
 
     /**
@@ -135,6 +211,7 @@ class AppDownloadManager(private val appContext: Context) {
 
     /**
      * Enqueues a music track and stores its metadata so it can be tracked and played offline.
+     * Automatically writes directly via SAF when a custom folder / SD card is configured.
      */
     fun enqueueMusicDownload(
         url: String,
@@ -149,6 +226,42 @@ class AppDownloadManager(private val appContext: Context) {
     ): Long {
         val cleanExt = extension.trimStart('.').lowercase().ifBlank { "mp3" }
         val safeName = "${sanitizeFileName(displayTitle)}.$cleanExt"
+        val customTreeUri = getCustomFolderUri()
+
+        if (customTreeUri != null) {
+            val recordId = "saf_${System.currentTimeMillis()}"
+            val displayPath = formatTreeUriDisplayPath(customTreeUri)
+            val record = DownloadedMusicRecord(
+                id = recordId,
+                downloadId = -1L,
+                songName = songName.ifBlank { displayTitle },
+                artist = artist,
+                albumName = albumName,
+                picUrl = picUrl,
+                fileName = safeName,
+                qualityBadge = qualityBadge.ifBlank { cleanExt.uppercase() },
+                extension = cleanExt,
+                displayPath = displayPath,
+                downloadedAt = System.currentTimeMillis()
+            )
+            val current = loadMusicRecords()
+                .filterNot { it.fileName.equals(safeName, ignoreCase = true) }
+                .toMutableList()
+            current.add(0, record)
+            saveMusicRecords(current)
+
+            activeSafDownloads[recordId] = ActiveSafDownload(status = MusicDownloadStatus.DOWNLOADING)
+            startSafAudioDownload(
+                recordId = recordId,
+                treeUri = customTreeUri,
+                url = url,
+                fileName = safeName,
+                mimeType = guessAudioMimeType(cleanExt),
+                referer = referer
+            )
+            return -1L
+        }
+
         val downloadId = enqueueMediaDownload(
             url = url,
             title = displayTitle,
@@ -168,10 +281,127 @@ class AppDownloadManager(private val appContext: Context) {
             displayPath = getMusicDownloadDisplayPath(),
             downloadedAt = System.currentTimeMillis()
         )
-        val current = loadMusicRecords().filterNot { it.fileName.equals(safeName, ignoreCase = true) }.toMutableList()
+        val current = loadMusicRecords()
+            .filterNot { it.fileName.equals(safeName, ignoreCase = true) }
+            .toMutableList()
         current.add(0, record)
         saveMusicRecords(current)
         return downloadId
+    }
+
+    private fun startSafAudioDownload(
+        recordId: String,
+        treeUri: Uri,
+        url: String,
+        fileName: String,
+        mimeType: String,
+        referer: String?
+    ) {
+        downloadScope.launch {
+            var createdDocUri: Uri? = null
+            try {
+                val resolver = appContext.contentResolver
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                )
+                // Remove existing file with the same name to prevent "(1)" duplicates
+                findChildDocumentUri(treeUri, fileName)?.let { existing ->
+                    runCatching { DocumentsContract.deleteDocument(resolver, existing) }
+                }
+
+                val docUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, fileName)
+                    ?: throw IOException("无法在所选目录创建文件，请重新授权下载目录")
+                createdDocUri = docUri
+
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", HttpClient.DEFAULT_USER_AGENT)
+                if (!referer.isNullOrBlank()) {
+                    reqBuilder.header("Referer", referer)
+                }
+
+                HttpClient.client.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("HTTP ${response.code}")
+                    }
+                    val body = response.body
+                    val total = body.contentLength().coerceAtLeast(0L)
+                    var copied = 0L
+
+                    resolver.openOutputStream(docUri, "w")?.use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                copied += read
+                                val prog = if (total > 0L) (copied.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                                activeSafDownloads[recordId] = ActiveSafDownload(
+                                    status = MusicDownloadStatus.DOWNLOADING,
+                                    downloadedBytes = copied,
+                                    totalBytes = if (total > 0L) total else copied,
+                                    progress = prog,
+                                    docUri = docUri.toString()
+                                )
+                            }
+                            out.flush()
+                        }
+                    } ?: throw IOException("无法写入目标文件流")
+
+                    val finalSize = copied.coerceAtLeast(total)
+                    val docUriStr = docUri.toString()
+                    activeSafDownloads[recordId] = ActiveSafDownload(
+                        status = MusicDownloadStatus.COMPLETED,
+                        downloadedBytes = finalSize,
+                        totalBytes = finalSize,
+                        progress = 1f,
+                        docUri = docUriStr
+                    )
+                    val updated = loadMusicRecords().map { r ->
+                        if (r.id == recordId) r.copy(localUri = docUriStr, fileSizeBytes = finalSize) else r
+                    }
+                    saveMusicRecords(updated)
+                }
+            } catch (_: Exception) {
+                createdDocUri?.let { uri ->
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+                }
+                activeSafDownloads[recordId] = ActiveSafDownload(status = MusicDownloadStatus.FAILED)
+            }
+        }
+    }
+
+    private fun findChildDocumentUri(treeUri: Uri, targetDisplayName: String): Uri? {
+        val resolver = appContext.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri)
+        )
+        return runCatching {
+            resolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                    if (name.equals(targetDisplayName, ignoreCase = true) && idCol >= 0) {
+                        val docId = cursor.getString(idCol)
+                        return@use DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    }
+                }
+                null
+            }
+        }.getOrNull()
     }
 
     private fun loadMusicRecords(): List<DownloadedMusicRecord> {
@@ -189,8 +419,8 @@ class AppDownloadManager(private val appContext: Context) {
     }
 
     /**
-     * Queries live DownloadManager status for tracked songs and merges any previously downloaded
-     * audio files found in MediaStore/local download folders.
+     * Queries live DownloadManager / SAF download status for tracked songs and merges any
+     * previously downloaded audio files found in MediaStore or the configured SAF/SD folder.
      */
     suspend fun getDownloadedMusicList(): List<DownloadedMusicItem> = withContext(Dispatchers.IO) {
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -209,7 +439,19 @@ class AppDownloadManager(private val appContext: Context) {
             var totalBytes = rec.fileSizeBytes
             var playableUri = rec.localUri
 
-            if (rec.downloadId > 0L) {
+            val safActive = activeSafDownloads[rec.id]
+            if (safActive != null) {
+                status = safActive.status
+                progress = safActive.progress
+                downloadedBytes = safActive.downloadedBytes
+                totalBytes = safActive.totalBytes.coerceAtLeast(rec.fileSizeBytes)
+                if (safActive.docUri.isNotBlank()) {
+                    playableUri = safActive.docUri
+                }
+                if (status == MusicDownloadStatus.COMPLETED) {
+                    activeSafDownloads.remove(rec.id)
+                }
+            } else if (rec.downloadId > 0L) {
                 val query = DownloadManager.Query().setFilterById(rec.downloadId)
                 val foundInDm = runCatching {
                     dm.query(query)?.use { cursor ->
@@ -265,14 +507,17 @@ class AppDownloadManager(private val appContext: Context) {
                     } ?: false
                 }.getOrDefault(false)
 
-                // If DownloadManager no longer tracks this ID, fall back to checking saved URI
                 if (!foundInDm && rec.localUri.isBlank()) {
                     continue
                 }
+            } else if (rec.localUri.isBlank()) {
+                // Stale unfinished SAF record from an earlier killed session
+                iterator.remove()
+                recordsChanged = true
+                continue
             }
 
             if (status == MusicDownloadStatus.COMPLETED && playableUri.isNotBlank() && !isUriReadable(playableUri)) {
-                // File was removed externally; skip stale entry
                 iterator.remove()
                 recordsChanged = true
                 continue
@@ -298,15 +543,84 @@ class AppDownloadManager(private val appContext: Context) {
             saveMusicRecords(storedRecords)
         }
 
-        // Also discover audio files already saved in configured Download/Music subfolder
         val scanned = scanExistingAudioFiles(seenFileNames)
         (result + scanned).sortedByDescending { it.record.downloadedAt }
     }
 
     private fun scanExistingAudioFiles(seenFileNames: MutableSet<String>): List<DownloadedMusicItem> {
         val discovered = mutableListOf<DownloadedMusicItem>()
+
+        // 1. Scan custom SAF / SD card folder if configured
+        getCustomFolderUri()?.let { treeUri ->
+            val displayPath = formatTreeUriDisplayPath(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            runCatching {
+                appContext.contentResolver.query(
+                    childrenUri,
+                    arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_SIZE,
+                        DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                    ),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+                    while (cursor.moveToNext()) {
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
+                        val ext = name.substringAfterLast('.', "").lowercase()
+                        if (ext !in AUDIO_EXTENSIONS) continue
+                        if (!seenFileNames.add(name.lowercase())) continue
+                        if (idIdx < 0) continue
+
+                        val docId = cursor.getString(idIdx)
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
+                        val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                        val modified = if (modIdx >= 0) cursor.getLong(modIdx) else System.currentTimeMillis()
+                        val baseName = name.substringBeforeLast('.')
+                        val parts = baseName.split(" - ", limit = 2)
+                        val songName = parts[0].trim().ifBlank { baseName }
+                        val artist = parts.getOrNull(1)?.trim().orEmpty()
+
+                        discovered.add(
+                            DownloadedMusicItem(
+                                record = DownloadedMusicRecord(
+                                    id = "safdoc_${docId.hashCode()}",
+                                    downloadId = -1L,
+                                    songName = songName,
+                                    artist = artist,
+                                    fileName = name,
+                                    qualityBadge = ext.uppercase(),
+                                    extension = ext,
+                                    displayPath = displayPath,
+                                    localUri = docUri,
+                                    fileSizeBytes = size,
+                                    downloadedAt = modified
+                                ),
+                                status = MusicDownloadStatus.COMPLETED,
+                                progress = 1f,
+                                downloadedBytes = size,
+                                totalBytes = size,
+                                playableUri = docUri
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Scan default MediaStore / public Download/Music subfolder
         val subDir = getMusicSubDir()
-        val displayPath = getMusicDownloadDisplayPath()
+        val displayPath = "内部存储/${getMusicRoot().envDir}/$subDir"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collections = listOf(
@@ -432,6 +746,17 @@ class AppDownloadManager(private val appContext: Context) {
      */
     suspend fun readLocalLyricFor(fileName: String): String = withContext(Dispatchers.IO) {
         val lrcName = "${fileName.substringBeforeLast('.')}.lrc"
+        // 1. Check custom SAF / SD card directory first
+        getCustomFolderUri()?.let { treeUri ->
+            findChildDocumentUri(treeUri, lrcName)?.let { docUri ->
+                val text = runCatching {
+                    appContext.contentResolver.openInputStream(docUri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+                if (!text.isNullOrBlank()) return@withContext text
+            }
+        }
+
+        // 2. Fallback to MediaStore / public folder
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collections = listOf(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
@@ -468,7 +793,9 @@ class AppDownloadManager(private val appContext: Context) {
 
     suspend fun deleteDownloadedMusic(item: DownloadedMusicItem): Boolean = withContext(Dispatchers.IO) {
         val rec = item.record
-        val updated = loadMusicRecords().filterNot { it.id == rec.id || it.fileName.equals(rec.fileName, ignoreCase = true) }
+        activeSafDownloads.remove(rec.id)
+        val updated = loadMusicRecords()
+            .filterNot { it.id == rec.id || it.fileName.equals(rec.fileName, ignoreCase = true) }
         saveMusicRecords(updated)
 
         var deleted = false
@@ -484,8 +811,16 @@ class AppDownloadManager(private val appContext: Context) {
                 val uri = uriStr.toUri()
                 when (uri.scheme) {
                     "content" -> {
-                        if (appContext.contentResolver.delete(uri, null, null) > 0) deleted = true
+                        val safDeleted = runCatching {
+                            DocumentsContract.deleteDocument(appContext.contentResolver, uri)
+                        }.getOrDefault(false)
+                        if (safDeleted) {
+                            deleted = true
+                        } else if (appContext.contentResolver.delete(uri, null, null) > 0) {
+                            deleted = true
+                        }
                     }
+
                     "file" -> {
                         val f = uri.path?.let { File(it) }
                         if (f != null && f.exists() && f.delete()) deleted = true
@@ -508,10 +843,28 @@ class AppDownloadManager(private val appContext: Context) {
     }
 
     /**
-     * Saves LRC lyric text directly into the configured public folder.
+     * Saves LRC lyric text directly into the configured custom SAF/SD folder or default public folder.
      */
     fun saveTextToDownloads(title: String, extension: String, content: String): String {
         val safeName = "${sanitizeFileName(title)}.${extension.trimStart('.')}"
+        val customTreeUri = getCustomFolderUri()
+        if (customTreeUri != null) {
+            val resolver = appContext.contentResolver
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                customTreeUri,
+                DocumentsContract.getTreeDocumentId(customTreeUri)
+            )
+            findChildDocumentUri(customTreeUri, safeName)?.let { existing ->
+                runCatching { DocumentsContract.deleteDocument(resolver, existing) }
+            }
+            val docUri = DocumentsContract.createDocument(resolver, parentDocUri, "text/plain", safeName)
+                ?: throw IllegalStateException("无法在自定义目录中创建歌词文件，请重新授权目录")
+            resolver.openOutputStream(docUri, "w")?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+            } ?: throw IllegalStateException("无法写入歌词文件")
+            return "${formatTreeUriDisplayPath(customTreeUri)}/$safeName"
+        }
+
         val root = getMusicRoot()
         val subDir = getMusicSubDir()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

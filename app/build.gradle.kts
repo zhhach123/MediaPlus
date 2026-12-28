@@ -30,8 +30,8 @@ android {
         applicationId = "com.zhhach.mediaplus"
         minSdk = 28
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 5
+        versionName = "1.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PGYER_API_KEY", "\"${secretValue("pgyer.apiKey", "PGYER_API_KEY")}\"")
@@ -41,8 +41,27 @@ android {
         }
     }
 
+    val releaseStoreFilePath = secretValue("signing.storeFile", "SIGNING_STORE_FILE")
+    val hasCustomReleaseKeystore = releaseStoreFilePath.isNotBlank() && file(releaseStoreFilePath).exists()
+
+    signingConfigs {
+        if (hasCustomReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath)
+                storePassword = secretValue("signing.storePassword", "SIGNING_STORE_PASSWORD")
+                keyAlias = secretValue("signing.keyAlias", "SIGNING_KEY_ALIAS")
+                keyPassword = secretValue("signing.keyPassword", "SIGNING_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = if (hasCustomReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
@@ -85,6 +104,7 @@ dependencies {
 
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.exoplayer.hls)
+    implementation(libs.media3.session)
     implementation(libs.media3.ui)
 
     implementation(libs.libtorrent4j)

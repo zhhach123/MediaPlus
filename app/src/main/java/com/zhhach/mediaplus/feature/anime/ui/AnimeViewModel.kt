@@ -28,7 +28,7 @@ enum class AnimeSubTab(val label: String) {
 
 data class AnimeUiState(
     val activeTab: AnimeSubTab = AnimeSubTab.HOME,
-    val activeSource: AnimeSourceId = AnimeSourceId.GIRIGIRI,
+    val activeSource: AnimeSourceId = AnimeSourceId.SILISILI,
     val sections: List<AnimeSection> = emptyList(),
     val isHomeLoading: Boolean = false,
     val homeError: String? = null,
@@ -41,7 +41,7 @@ data class AnimeUiState(
     val isSearchLoading: Boolean = false,
     val searchError: String? = null,
     val selectedAnimeItem: AnimeItem? = null,
-    val selectedAnimeSource: AnimeSourceId = AnimeSourceId.GIRIGIRI,
+    val selectedAnimeSource: AnimeSourceId = AnimeSourceId.SILISILI,
     val animeDetail: AnimeDetail? = null,
     val isDetailLoading: Boolean = false,
     val detailError: String? = null,
