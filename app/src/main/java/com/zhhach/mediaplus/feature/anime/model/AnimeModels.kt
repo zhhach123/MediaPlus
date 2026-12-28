@@ -1,5 +1,7 @@
 package com.zhhach.mediaplus.feature.anime.model
 
+import kotlinx.serialization.Serializable
+
 enum class AnimeSourceId(
     val displayName: String,
     val defaultDomain: String
@@ -42,3 +44,44 @@ data class AnimeVideoStream(
     val url: String,
     val headers: Map<String, String> = emptyMap()
 )
+
+@Serializable
+data class AnimeFavorite(
+    val sourceId: String,
+    val title: String,
+    val imgUrl: String,
+    val detailUrl: String,
+    val episodeInfo: String = "",
+    val addedAt: Long = System.currentTimeMillis()
+) {
+    fun resolveSource(): AnimeSourceId =
+        AnimeSourceId.entries.firstOrNull { it.name == sourceId } ?: AnimeSourceId.GIRIGIRI
+
+    fun toAnimeItem(): AnimeItem = AnimeItem(
+        title = title,
+        imgUrl = imgUrl,
+        detailUrl = detailUrl,
+        episodeInfo = episodeInfo
+    )
+}
+
+@Serializable
+data class AnimeHistoryItem(
+    val sourceId: String,
+    val title: String,
+    val imgUrl: String,
+    val detailUrl: String,
+    val lastEpisodeName: String,
+    val lastEpisodeUrl: String,
+    val watchedAt: Long = System.currentTimeMillis()
+) {
+    fun resolveSource(): AnimeSourceId =
+        AnimeSourceId.entries.firstOrNull { it.name == sourceId } ?: AnimeSourceId.GIRIGIRI
+
+    fun toAnimeItem(): AnimeItem = AnimeItem(
+        title = title,
+        imgUrl = imgUrl,
+        detailUrl = detailUrl,
+        episodeInfo = "看到 $lastEpisodeName"
+    )
+}

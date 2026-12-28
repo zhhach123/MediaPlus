@@ -357,7 +357,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "新添加的磁力下载与边下边播任务将保存到所选目录：",
+                        text = "新添加的磁力下载与边下边播任务将保存到所选目录。推荐使用「应用内部高速存储」，可避开 Android 15/16 外部 FUSE 文件系统闪退，下载完成后可在 BT 任务中一键导出到系统 Download 目录。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -394,7 +394,7 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         torrentEngine.updateSaveLocation(
-                            TorrentStorageLocation.APP_EXTERNAL_TORRENTS,
+                            TorrentStorageLocation.APP_INTERNAL_FILES,
                             TorrentEngine.DEFAULT_SUBDIR
                         )
                         showTorrentPathDialog = false

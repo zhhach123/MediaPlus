@@ -3,18 +3,29 @@ package com.zhhach.mediaplus.feature.music.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.zhhach.mediaplus.MediaPlusApp
+import com.zhhach.mediaplus.core.download.DownloadedMusicItem
+import com.zhhach.mediaplus.core.download.MusicDownloadStatus
 import com.zhhach.mediaplus.feature.music.model.MusicCollectionInfo
 import com.zhhach.mediaplus.feature.music.model.MusicPlatform
 import com.zhhach.mediaplus.feature.music.model.MusicQuality
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 import com.zhhach.mediaplus.feature.music.model.QuarkShareResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+enum class MusicSubTab(val label: String) {
+    SEARCH("搜索"),
+    DOWNLOADS("已下载")
+}
+
 data class MusicUiState(
+    val activeTab: MusicSubTab = MusicSubTab.SEARCH,
     val query: String = "",
     val selectedPlatform: MusicPlatform = MusicPlatform.KUWO,
     val songs: List<MusicSong> = emptyList(),
@@ -31,7 +42,11 @@ data class MusicUiState(
     val quarkSong: MusicSong? = null,
     val quarkShare: QuarkShareResult? = null,
     val isQuarkLoading: Boolean = false,
-    val quarkError: String? = null
+    val quarkError: String? = null,
+    // Downloaded local music state
+    val downloadedItems: List<DownloadedMusicItem> = emptyList(),
+    val isDownloadsLoading: Boolean = false,
+    val downloadDirPath: String = ""
 )
 
 class MusicViewModel : ViewModel() {
@@ -41,10 +56,118 @@ class MusicViewModel : ViewModel() {
     private val audioPlayer = app.audioPlayerManager
     private val downloader = app.appDownloadManager
 
-    private val _uiState = MutableStateFlow(MusicUiState())
+    private val _uiState = MutableStateFlow(
+        MusicUiState(downloadDirPath = downloader.getMusicDownloadDisplayPath())
+    )
     val uiState: StateFlow<MusicUiState> = _uiState.asStateFlow()
 
     val playbackState = audioPlayer.state
+
+    private var downloadPollJob: Job? = null
+
+    init {
+        refreshDownloads(showLoading = false)
+    }
+
+    fun selectTab(tab: MusicSubTab) {
+        _uiState.update {
+            it.copy(
+                activeTab = tab,
+                downloadDirPath = downloader.getMusicDownloadDisplayPath()
+            )
+        }
+        if (tab == MusicSubTab.DOWNLOADS) {
+            refreshDownloads(showLoading = _uiState.value.downloadedItems.isEmpty())
+        }
+    }
+
+    fun refreshDownloads(showLoading: Boolean = true) {
+        if (showLoading) {
+            _uiState.update { it.copy(isDownloadsLoading = true) }
+        }
+        viewModelScope.launch {
+            val list = runCatching { downloader.getDownloadedMusicList() }.getOrDefault(emptyList())
+            _uiState.update {
+                it.copy(
+                    downloadedItems = list,
+                    isDownloadsLoading = false,
+                    downloadDirPath = downloader.getMusicDownloadDisplayPath()
+                )
+            }
+            if (list.any { it.status == MusicDownloadStatus.DOWNLOADING }) {
+                ensureDownloadPolling()
+            }
+        }
+    }
+
+    private fun ensureDownloadPolling() {
+        if (downloadPollJob?.isActive == true) return
+        downloadPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1500)
+                val list = runCatching { downloader.getDownloadedMusicList() }.getOrDefault(emptyList())
+                _uiState.update {
+                    it.copy(
+                        downloadedItems = list,
+                        downloadDirPath = downloader.getMusicDownloadDisplayPath()
+                    )
+                }
+                if (list.none { it.status == MusicDownloadStatus.DOWNLOADING }) {
+                    break
+                }
+            }
+        }
+    }
+
+    fun playDownloadedItem(item: DownloadedMusicItem) {
+        if (item.status == MusicDownloadStatus.DOWNLOADING) {
+            val pct = (item.progress * 100).toInt()
+            _uiState.update { it.copy(toastMessage = "歌曲正在下载中 ($pct%)，请稍候...") }
+            return
+        }
+        if (item.status == MusicDownloadStatus.FAILED || item.playableUri.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "该文件不可播放，请重新下载") }
+            return
+        }
+        val rec = item.record
+        val localSong = MusicSong(
+            id = rec.id,
+            mediaId = rec.id,
+            name = rec.songName,
+            artist = rec.artist.ifBlank { "本地音乐" },
+            albumName = rec.albumName,
+            albumId = "",
+            picUrl = rec.picUrl,
+            platform = "local",
+            hasSq = rec.extension.equals("flac", ignoreCase = true),
+            hasHq = rec.qualityBadge.contains("320"),
+            time = "",
+            sign = "",
+            qualities = emptyList()
+        )
+        viewModelScope.launch {
+            val localLrc = runCatching { downloader.readLocalLyricFor(rec.fileName) }.getOrDefault("")
+            audioPlayer.playSong(localSong, item.playableUri, rawLrc = localLrc)
+        }
+    }
+
+    fun deleteDownloadedItem(item: DownloadedMusicItem) {
+        viewModelScope.launch {
+            runCatching { downloader.deleteDownloadedMusic(item) }
+                .onSuccess {
+                    if (audioPlayer.state.value.currentSong?.requestSongId == item.record.id) {
+                        audioPlayer.stopAndClear()
+                    }
+                    _uiState.update { it.copy(toastMessage = "已删除：${item.record.songName}") }
+                    refreshDownloads(showLoading = false)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(toastMessage = "删除失败：${err.localizedMessage ?: "未知错误"}")
+                    }
+                }
+        }
+    }
 
     fun onQueryChange(value: String) {
         _uiState.update { it.copy(query = value) }
@@ -66,6 +189,7 @@ class MusicViewModel : ViewModel() {
         val platform = _uiState.value.selectedPlatform
         _uiState.update {
             it.copy(
+                activeTab = MusicSubTab.SEARCH,
                 query = keyword,
                 isLoading = true,
                 errorMessage = null,
@@ -207,18 +331,24 @@ class MusicViewModel : ViewModel() {
         viewModelScope.launch {
             runCatching {
                 val url = repository.resolveAudioUrl(song, quality, activePlatform)
-                downloader.enqueueMediaDownload(
+                downloader.enqueueMusicDownload(
                     url = url,
-                    title = song.displayFileName,
-                    extension = quality.fileExtension
+                    songName = song.name,
+                    artist = song.artist,
+                    albumName = song.albumName,
+                    picUrl = song.picUrl,
+                    displayTitle = song.displayFileName,
+                    extension = quality.fileExtension,
+                    qualityBadge = quality.badge
                 )
             }.onSuccess {
                 _uiState.update {
                     it.copy(
                         resolvingMessage = null,
-                        toastMessage = "已加入系统下载队列 (${downloader.getMusicDownloadDisplayPath()}): ${song.displayFileName}.${quality.fileExtension}"
+                        toastMessage = "已开始下载 (${downloader.getMusicDownloadDisplayPath()}): ${song.displayFileName}.${quality.fileExtension}"
                     )
                 }
+                refreshDownloads(showLoading = false)
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(

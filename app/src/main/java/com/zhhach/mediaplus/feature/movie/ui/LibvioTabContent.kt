@@ -87,35 +87,12 @@ fun LibvioBrowseTab(
     onOpenDomainSettings: () -> Unit,
     onOpenWebsiteInBrowser: (String) -> Unit
 ) {
-    val focusManager = LocalFocusManager.current
-
     Column(modifier = Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = state.libvioQuery,
-            onValueChange = onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            placeholder = { Text("在 LIBVIO 搜索电影/美剧/日韩剧...") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (state.libvioQuery.isNotEmpty()) {
-                        IconButton(onClick = { onQueryChange("") }) {
-                            Icon(Icons.Rounded.Clear, contentDescription = "清空")
-                        }
-                    }
-                    TextButton(onClick = {
-                        focusManager.clearFocus()
-                        onSearch(null)
-                    }) { Text("搜索") }
-                }
-            },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = {
-                focusManager.clearFocus()
-                onSearch(null)
-            })
+        CompactMovieSearchBar(
+            query = state.libvioQuery,
+            placeholder = "在 LIBVIO 搜索电影/美剧/日韩剧...",
+            onQueryChange = onQueryChange,
+            onSearch = { onSearch(null) }
         )
 
         Spacer(modifier = Modifier.height(6.dp))

@@ -1,8 +1,5 @@
 package com.zhhach.mediaplus.core.torrent
 
-import org.libtorrent4j.Priority
-import org.libtorrent4j.TorrentHandle
-import org.libtorrent4j.TorrentInfo
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -21,17 +18,38 @@ import kotlin.math.min
 /**
  * Embedded HTTP/1.1 range server on 127.0.0.1 that bridges libtorrent4j downloads
  * to Media3 ExoPlayer for true sequential torrent streaming (边下边播).
+ *
+ * Intentionally stores ONLY pure JVM metadata (no native SWIG TorrentHandle / TorrentInfo
+ * pointers) to avoid use-after-free SIGSEGV crashes when libtorrent alerts are recycled.
  */
 class LocalTorrentHttpServer {
 
+    interface PieceBridge {
+        fun isTorrentValid(infoHash: String): Boolean
+        fun havePiece(infoHash: String, pieceIndex: Int): Boolean
+        fun prioritizeWindow(infoHash: String, startPiece: Int, totalPieces: Int, lookahead: Int = 8)
+    }
+
     data class StreamTarget(
         val infoHash: String,
-        val handle: TorrentHandle,
-        val torrentInfo: TorrentInfo,
-        val fileIndex: Int,
         val file: File,
-        val fileSize: Long
-    )
+        val fileSize: Long,
+        val fileOffsetInTorrent: Long,
+        val pieceLength: Long,
+        val totalPieces: Int,
+        val bridge: PieceBridge
+    ) {
+        fun pieceForFileOffset(posInFile: Long): Int {
+            val absOffset = (fileOffsetInTorrent + posInFile).coerceAtLeast(0L)
+            return (absOffset / pieceLength).toInt().coerceIn(0, (totalPieces - 1).coerceAtLeast(0))
+        }
+
+        fun bytesRemainingInPiece(posInFile: Long): Long {
+            val absOffset = (fileOffsetInTorrent + posInFile).coerceAtLeast(0L)
+            val offsetInPiece = absOffset % pieceLength
+            return (pieceLength - offsetInPiece).coerceAtLeast(1L)
+        }
+    }
 
     private val targets = ConcurrentHashMap<String, StreamTarget>()
     private val running = AtomicBoolean(false)
@@ -52,7 +70,9 @@ class LocalTorrentHttpServer {
             while (running.get()) {
                 try {
                     val client = socket.accept()
-                    clientPool.execute { handleClient(client) }
+                    clientPool.execute {
+                        runCatching { handleClient(client) }
+                    }
                 } catch (_: Exception) {
                     if (!running.get()) break
                 }
@@ -102,12 +122,17 @@ class LocalTorrentHttpServer {
             val hash = rawPath.removePrefix("/stream/").lowercase()
             val target = targets[hash]
             val out = sock.getOutputStream()
-            if (target == null || !target.handle.isValid) {
+            if (target == null || !target.bridge.isTorrentValid(hash)) {
                 writeSimpleResponse(out, "404 Not Found", "Stream not ready")
                 return
             }
 
             val totalLength = target.fileSize
+            if (totalLength <= 0L) {
+                writeSimpleResponse(out, "404 Not Found", "Empty media file")
+                return
+            }
+
             var rangeStart = 0L
             var rangeEnd = totalLength - 1L
             var isPartial = false
@@ -167,18 +192,16 @@ class LocalTorrentHttpServer {
         rangeEnd: Long,
         out: OutputStream
     ) {
-        val ti = target.torrentInfo
-        val handle = target.handle
-        val pieceLength = ti.pieceLength().toLong().coerceAtLeast(16_384L)
-        val totalPieces = ti.numPieces()
+        val hash = target.infoHash
+        val bridge = target.bridge
 
         // Prioritize the starting piece and a small lookahead window immediately
-        val startPiece = ti.mapFile(target.fileIndex, rangeStart, 1).piece()
-        prioritizeWindow(handle, startPiece, totalPieces)
+        val startPiece = target.pieceForFileOffset(rangeStart)
+        bridge.prioritizeWindow(hash, startPiece, target.totalPieces)
 
         // Wait briefly for the backing file to be created by libtorrent
         var fileWait = 0
-        while (!target.file.exists() && fileWait < 120 && running.get() && handle.isValid) {
+        while (!target.file.exists() && fileWait < 120 && running.get() && bridge.isTorrentValid(hash)) {
             Thread.sleep(250)
             fileWait++
         }
@@ -187,17 +210,18 @@ class LocalTorrentHttpServer {
         RandomAccessFile(target.file, "r").use { raf ->
             val buffer = ByteArray(64 * 1024)
             var currentPos = rangeStart
-            while (currentPos <= rangeEnd && running.get() && handle.isValid) {
-                val neededPiece = ti.mapFile(target.fileIndex, currentPos, 1).piece()
-                if (!waitForPiece(handle, neededPiece, totalPieces)) {
+            while (currentPos <= rangeEnd && running.get() && bridge.isTorrentValid(hash)) {
+                val neededPiece = target.pieceForFileOffset(currentPos)
+                if (!waitForPiece(target, neededPiece)) {
                     break
                 }
 
                 // Determine how many contiguous bytes are ready within this piece
-                val nextPieceBoundary = ((currentPos / pieceLength) + 1) * pieceLength
+                val bytesLeftInPiece = target.bytesRemainingInPiece(currentPos)
                 val maxReadable = min(rangeEnd - currentPos + 1L, buffer.size.toLong())
-                    .coerceAtMost((nextPieceBoundary - currentPos).coerceAtLeast(1L))
+                    .coerceAtMost(bytesLeftInPiece)
                     .toInt()
+                    .coerceAtLeast(1)
 
                 raf.seek(currentPos)
                 val read = raf.read(buffer, 0, maxReadable)
@@ -217,30 +241,18 @@ class LocalTorrentHttpServer {
         }
     }
 
-    private fun prioritizeWindow(handle: TorrentHandle, startPiece: Int, totalPieces: Int) {
-        if (!handle.isValid) return
-        val lookahead = 8
-        for (i in 0 until lookahead) {
-            val piece = startPiece + i
-            if (piece in 0 until totalPieces && !handle.havePiece(piece)) {
-                runCatching {
-                    handle.piecePriority(piece, Priority.TOP_PRIORITY)
-                    handle.setPieceDeadline(piece, (i + 1) * 200)
-                }
-            }
-        }
-    }
-
-    private fun waitForPiece(handle: TorrentHandle, piece: Int, totalPieces: Int): Boolean {
-        if (!handle.isValid) return false
-        if (handle.havePiece(piece)) return true
-        prioritizeWindow(handle, piece, totalPieces)
+    private fun waitForPiece(target: StreamTarget, piece: Int): Boolean {
+        val hash = target.infoHash
+        val bridge = target.bridge
+        if (!bridge.isTorrentValid(hash)) return false
+        if (bridge.havePiece(hash, piece)) return true
+        bridge.prioritizeWindow(hash, piece, target.totalPieces)
         val deadlineMs = System.currentTimeMillis() + 60_000L
-        while (running.get() && handle.isValid && System.currentTimeMillis() < deadlineMs) {
-            if (handle.havePiece(piece)) return true
+        while (running.get() && bridge.isTorrentValid(hash) && System.currentTimeMillis() < deadlineMs) {
+            if (bridge.havePiece(hash, piece)) return true
             Thread.sleep(150)
         }
-        return handle.isValid && handle.havePiece(piece)
+        return bridge.isTorrentValid(hash) && bridge.havePiece(hash, piece)
     }
 
     private fun writeSimpleResponse(out: OutputStream, status: String, body: String) {

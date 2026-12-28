@@ -11,11 +11,13 @@ import com.zhhach.mediaplus.feature.movie.model.LibvioResourceEntry
 import com.zhhach.mediaplus.feature.movie.model.MagnetItem
 import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class MovieSubTab(val label: String) {
     LIBVIO("LIBVIO云盘"),
@@ -335,7 +337,9 @@ class MovieViewModel : ViewModel() {
     fun startOnlineStream(magnetUri: String, title: String) {
         viewModelScope.launch {
             runCatching {
-                torrentEngine.startMagnet(magnetUri = magnetUri, title = title, streamMode = true)
+                withContext(Dispatchers.IO) {
+                    torrentEngine.startMagnet(magnetUri = magnetUri, title = title, streamMode = true)
+                }
             }.onSuccess { hash ->
                 _uiState.update { it.copy(bufferingHash = hash) }
             }.onFailure { err ->
@@ -349,7 +353,9 @@ class MovieViewModel : ViewModel() {
     fun startDownload(magnetUri: String, title: String) {
         viewModelScope.launch {
             runCatching {
-                torrentEngine.startMagnet(magnetUri = magnetUri, title = title, streamMode = false)
+                withContext(Dispatchers.IO) {
+                    torrentEngine.startMagnet(magnetUri = magnetUri, title = title, streamMode = false)
+                }
             }.onSuccess {
                 _uiState.update {
                     it.copy(
@@ -370,13 +376,32 @@ class MovieViewModel : ViewModel() {
     }
 
     fun togglePause(infoHash: String) {
-        torrentEngine.togglePause(infoHash)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { torrentEngine.togglePause(infoHash) }
+        }
     }
 
     fun removeTask(infoHash: String, deleteFiles: Boolean = true) {
-        torrentEngine.removeTask(infoHash, deleteFiles)
         if (_uiState.value.bufferingHash.equals(infoHash, ignoreCase = true)) {
             _uiState.update { it.copy(bufferingHash = null) }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { torrentEngine.removeTask(infoHash, deleteFiles) }
+        }
+    }
+
+    fun exportTaskToDownloads(infoHash: String) {
+        _uiState.update { it.copy(toastMessage = "正在导出视频到系统 Download/MediaPlus...") }
+        viewModelScope.launch {
+            torrentEngine.exportVideoToPublicDownloads(infoHash)
+                .onSuccess { dest ->
+                    _uiState.update { it.copy(toastMessage = "导出成功：$dest") }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(toastMessage = "导出失败：${err.localizedMessage ?: "未知错误"}")
+                    }
+                }
         }
     }
 

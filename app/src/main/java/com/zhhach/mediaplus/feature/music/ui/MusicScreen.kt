@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,11 +28,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
@@ -50,7 +55,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +80,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
+import com.zhhach.mediaplus.core.download.DownloadedMusicItem
+import com.zhhach.mediaplus.core.download.MusicDownloadStatus
+import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.music.model.MusicPlatform
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 
@@ -111,66 +121,32 @@ fun MusicScreen(
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold
             )
-            IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Rounded.Settings, contentDescription = "设置")
+            Row {
+                if (state.activeTab == MusicSubTab.DOWNLOADS) {
+                    IconButton(onClick = { viewModel.refreshDownloads(showLoading = true) }) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新已下载")
+                    }
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Rounded.Settings, contentDescription = "设置")
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
-        // Search input
-        OutlinedTextField(
-            value = state.query,
-            onValueChange = viewModel::onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            placeholder = {
-                Text(
-                    text = if (state.selectedPlatform == MusicPlatform.KUWO) {
-                        "输入歌名、歌手，或粘贴酷我专辑/歌单链接"
-                    } else {
-                        "输入歌曲名称或歌手进行搜索"
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (state.query.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.onQueryChange("") }) {
-                            Icon(Icons.Rounded.Clear, contentDescription = "清空")
-                        }
-                    }
-                    TextButton(onClick = {
-                        focusManager.clearFocus()
-                        viewModel.search()
-                    }) {
-                        Text("搜索")
-                    }
+        val tabIndex = MusicSubTab.entries.indexOf(state.activeTab)
+        SecondaryTabRow(selectedTabIndex = tabIndex) {
+            MusicSubTab.entries.forEach { tab ->
+                val title = if (tab == MusicSubTab.DOWNLOADS && state.downloadedItems.isNotEmpty()) {
+                    "${tab.label} (${state.downloadedItems.size})"
+                } else {
+                    tab.label
                 }
-            },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = {
-                focusManager.clearFocus()
-                viewModel.search()
-            })
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // Platform selector chips
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            items(MusicPlatform.entries) { platform ->
-                FilterChip(
-                    selected = state.selectedPlatform == platform,
-                    onClick = { viewModel.selectPlatform(platform) },
-                    label = { Text(platform.label) }
+                Tab(
+                    selected = state.activeTab == tab,
+                    onClick = { viewModel.selectTab(tab) },
+                    text = { Text(title, maxLines = 1) }
                 )
             }
         }
@@ -186,132 +162,210 @@ fun MusicScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        // Main list area
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                state.isLoading -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator()
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text("正在搜索曲库...", style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                }
+            when (state.activeTab) {
+                MusicSubTab.SEARCH -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        // Search input
+                        OutlinedTextField(
+                            value = state.query,
+                            onValueChange = viewModel::onQueryChange,
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            placeholder = {
+                                Text(
+                                    text = if (state.selectedPlatform == MusicPlatform.KUWO) {
+                                        "输入歌名、歌手，或粘贴酷我专辑/歌单链接"
+                                    } else {
+                                        "输入歌曲名称或歌手进行搜索"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            trailingIcon = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (state.query.isNotEmpty()) {
+                                        IconButton(onClick = { viewModel.onQueryChange("") }) {
+                                            Icon(Icons.Rounded.Clear, contentDescription = "清空")
+                                        }
+                                    }
+                                    TextButton(onClick = {
+                                        focusManager.clearFocus()
+                                        viewModel.search()
+                                    }) {
+                                        Text("搜索")
+                                    }
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = {
+                                focusManager.clearFocus()
+                                viewModel.search()
+                            })
+                        )
 
-                state.errorMessage != null -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = state.errorMessage ?: "",
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(onClick = { viewModel.search() }) {
-                                Text("重试")
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Platform selector chips
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(MusicPlatform.entries) { platform ->
+                                FilterChip(
+                                    selected = state.selectedPlatform == platform,
+                                    onClick = { viewModel.selectPlatform(platform) },
+                                    label = { Text(platform.label) }
+                                )
                             }
                         }
-                    }
-                }
 
-                state.songs.isEmpty() -> {
-                    MusicEmptySuggestions(onPickKeyword = { viewModel.search(it) })
-                }
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                else -> {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp)
-                    ) {
-                        state.collectionInfo?.let { info ->
-                            item("collection_header") {
-                                Card(
-                                    shape = RoundedCornerShape(16.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.secondaryContainer
-                                    )
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AsyncImage(
-                                            model = info.picUrl,
-                                            contentDescription = info.name,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(64.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                        )
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
+                        // Main list area
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            when {
+                                state.isLoading -> {
+                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            CircularProgressIndicator()
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text("正在搜索曲库...", style = MaterialTheme.typography.bodyMedium)
+                                        }
+                                    }
+                                }
+
+                                state.errorMessage != null -> {
+                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             Text(
-                                                text = info.name,
-                                                style = MaterialTheme.typography.titleMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                text = state.errorMessage ?: "",
+                                                color = MaterialTheme.colorScheme.error,
+                                                style = MaterialTheme.typography.bodyMedium
                                             )
-                                            if (info.description.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(12.dp))
+                                            Button(onClick = { viewModel.search() }) {
+                                                Text("重试")
+                                            }
+                                        }
+                                    }
+                                }
+
+                                state.songs.isEmpty() -> {
+                                    MusicEmptySuggestions(onPickKeyword = { viewModel.search(it) })
+                                }
+
+                                else -> {
+                                    LazyColumn(
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        contentPadding = PaddingValues(bottom = 16.dp)
+                                    ) {
+                                        state.collectionInfo?.let { info ->
+                                            item("collection_header") {
+                                                Card(
+                                                    shape = RoundedCornerShape(16.dp),
+                                                    colors = CardDefaults.cardColors(
+                                                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                                                    )
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        AsyncImage(
+                                                            model = info.picUrl,
+                                                            contentDescription = info.name,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier
+                                                                .size(64.dp)
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                        )
+                                                        Spacer(modifier = Modifier.width(12.dp))
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                text = info.name,
+                                                                style = MaterialTheme.typography.titleMedium,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                            if (info.description.isNotBlank()) {
+                                                                Text(
+                                                                    text = info.description,
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    maxLines = 2,
+                                                                    overflow = TextOverflow.Ellipsis
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        state.total?.let { total ->
+                                            item("result_count") {
                                                 Text(
-                                                    text = info.description,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    text = "共找到 $total 首相关曲目",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
+                                            }
+                                        }
+
+                                        items(state.songs, key = { "${it.platform}-${it.requestSongId}-${it.name}" }) { song ->
+                                            val isCurrent = playbackState.currentSong?.requestSongId == song.requestSongId
+                                            MusicSongRow(
+                                                song = song,
+                                                isPlayingCurrent = isCurrent && playbackState.isPlaying,
+                                                onPlay = { viewModel.previewSong(song) },
+                                                onDownload = { viewModel.openDownloadSheet(song) },
+                                                onArtistClick = { if (song.artist.isNotBlank()) viewModel.search(song.artist) },
+                                                onAlbumClick = { viewModel.openAlbum(song) }
+                                            )
+                                        }
+
+                                        if (state.hasMore) {
+                                            item("load_more") {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 8.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    if (state.isLoadingMore) {
+                                                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                                                    } else {
+                                                        OutlinedButton(onClick = { viewModel.loadMore() }) {
+                                                            Text("加载更多")
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-
-                        state.total?.let { total ->
-                            item("result_count") {
-                                Text(
-                                    text = "共找到 $total 首相关曲目",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        items(state.songs, key = { "${it.platform}-${it.requestSongId}-${it.name}" }) { song ->
-                            val isCurrent = playbackState.currentSong?.requestSongId == song.requestSongId
-                            MusicSongRow(
-                                song = song,
-                                isPlayingCurrent = isCurrent && playbackState.isPlaying,
-                                onPlay = { viewModel.previewSong(song) },
-                                onDownload = { viewModel.openDownloadSheet(song) },
-                                onArtistClick = { if (song.artist.isNotBlank()) viewModel.search(song.artist) },
-                                onAlbumClick = { viewModel.openAlbum(song) }
-                            )
-                        }
-
-                        if (state.hasMore) {
-                            item("load_more") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (state.isLoadingMore) {
-                                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                                    } else {
-                                        OutlinedButton(onClick = { viewModel.loadMore() }) {
-                                            Text("加载更多")
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
+                }
+
+                MusicSubTab.DOWNLOADS -> {
+                    MusicDownloadsTab(
+                        items = state.downloadedItems,
+                        isLoading = state.isDownloadsLoading,
+                        downloadDirPath = state.downloadDirPath,
+                        playingSongId = if (playbackState.isPlaying) playbackState.currentSong?.requestSongId else null,
+                        onPlay = viewModel::playDownloadedItem,
+                        onDelete = viewModel::deleteDownloadedItem
+                    )
                 }
             }
         }
@@ -475,6 +529,231 @@ fun MusicScreen(
                         Text("关闭")
                     }
                 }
+            }
+        )
+    }
+}
+
+@Composable
+private fun MusicDownloadsTab(
+    items: List<DownloadedMusicItem>,
+    isLoading: Boolean,
+    downloadDirPath: String,
+    playingSongId: String?,
+    onPlay: (DownloadedMusicItem) -> Unit,
+    onDelete: (DownloadedMusicItem) -> Unit
+) {
+    var pendingDelete by remember { mutableStateOf<DownloadedMusicItem?>(null) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "保存目录：$downloadDirPath",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        when {
+            isLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+
+            items.isEmpty() -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DownloadDone,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "暂无已下载音乐",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "在搜索页点击歌曲右侧下载按钮即可保存到本地，支持离线播放",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    items(items, key = { it.record.id }) { item ->
+                        val rec = item.record
+                        val isPlaying = playingSongId == rec.id
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            tonalElevation = if (isPlaying) 4.dp else 1.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPlay(item) }
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (rec.picUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = rec.picUrl,
+                                            contentDescription = rec.songName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(50.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(50.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.primaryContainer),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.MusicNote,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(12.dp))
+
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = rec.songName,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isPlaying) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (rec.qualityBadge.isNotBlank()) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                QualityTag(
+                                                    text = rec.qualityBadge,
+                                                    bgColor = when {
+                                                        rec.extension.equals("flac", true) -> Color(0xFFD32F2F)
+                                                        rec.qualityBadge.contains("320") -> Color(0xFF2E7D32)
+                                                        else -> MaterialTheme.colorScheme.primary
+                                                    }
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        val sizeText = if (item.totalBytes > 0L) FormatUtil.formatFileSize(item.totalBytes) else ""
+                                        val metaText = buildList {
+                                            if (rec.artist.isNotBlank()) add(rec.artist)
+                                            if (sizeText.isNotBlank()) add(sizeText)
+                                            when (item.status) {
+                                                MusicDownloadStatus.DOWNLOADING -> add("下载中 ${(item.progress * 100).toInt()}%")
+                                                MusicDownloadStatus.FAILED -> add("下载失败")
+                                                MusicDownloadStatus.COMPLETED -> add("本地已保存")
+                                            }
+                                        }.joinToString(" · ")
+                                        Text(
+                                            text = metaText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (item.status == MusicDownloadStatus.FAILED) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    if (item.status == MusicDownloadStatus.COMPLETED) {
+                                        IconButton(onClick = { onPlay(item) }) {
+                                            Icon(
+                                                imageVector = if (isPlaying) Icons.Rounded.GraphicEq else Icons.Rounded.PlayArrow,
+                                                contentDescription = "播放本地歌曲",
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    IconButton(onClick = { pendingDelete = item }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Delete,
+                                            contentDescription = "删除本地歌曲",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                if (item.status == MusicDownloadStatus.DOWNLOADING) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    if (item.progress > 0f) {
+                                        LinearProgressIndicator(
+                                            progress = { item.progress.coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除已下载音乐") },
+            text = { Text("确定删除「${target.record.fileName}」及其本地文件吗？") },
+            confirmButton = {
+                Button(onClick = {
+                    val toDelete = target
+                    pendingDelete = null
+                    onDelete(toDelete)
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
             }
         )
     }

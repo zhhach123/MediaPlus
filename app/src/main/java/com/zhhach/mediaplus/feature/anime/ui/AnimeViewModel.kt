@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.zhhach.mediaplus.MediaPlusApp
 import com.zhhach.mediaplus.feature.anime.model.AnimeDetail
 import com.zhhach.mediaplus.feature.anime.model.AnimeEpisode
+import com.zhhach.mediaplus.feature.anime.model.AnimeFavorite
+import com.zhhach.mediaplus.feature.anime.model.AnimeHistoryItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeSection
 import com.zhhach.mediaplus.feature.anime.model.AnimeSourceId
@@ -19,7 +21,9 @@ import java.util.Calendar
 enum class AnimeSubTab(val label: String) {
     HOME("推荐"),
     SCHEDULE("追番表"),
-    SEARCH("搜索")
+    SEARCH("搜索"),
+    FAVORITES("收藏"),
+    HISTORY("记录")
 }
 
 data class AnimeUiState(
@@ -37,6 +41,7 @@ data class AnimeUiState(
     val isSearchLoading: Boolean = false,
     val searchError: String? = null,
     val selectedAnimeItem: AnimeItem? = null,
+    val selectedAnimeSource: AnimeSourceId = AnimeSourceId.GIRIGIRI,
     val animeDetail: AnimeDetail? = null,
     val isDetailLoading: Boolean = false,
     val detailError: String? = null,
@@ -64,9 +69,15 @@ class AnimeViewModel : ViewModel() {
     private val repository = MediaPlusApp.getInstance().animeRepository
 
     private val _uiState = MutableStateFlow(
-        AnimeUiState(activeSource = repository.activeSourceId.value)
+        AnimeUiState(
+            activeSource = repository.activeSourceId.value,
+            selectedAnimeSource = repository.activeSourceId.value
+        )
     )
     val uiState: StateFlow<AnimeUiState> = _uiState.asStateFlow()
+
+    val favorites: StateFlow<List<AnimeFavorite>> = repository.favorites
+    val history: StateFlow<List<AnimeHistoryItem>> = repository.history
 
     init {
         loadHome()
@@ -77,7 +88,7 @@ class AnimeViewModel : ViewModel() {
         when (tab) {
             AnimeSubTab.HOME -> if (_uiState.value.sections.isEmpty() && !_uiState.value.isHomeLoading) loadHome()
             AnimeSubTab.SCHEDULE -> if (_uiState.value.weekData.isEmpty() && !_uiState.value.isWeekLoading) loadWeekData()
-            AnimeSubTab.SEARCH -> Unit
+            AnimeSubTab.SEARCH, AnimeSubTab.FAVORITES, AnimeSubTab.HISTORY -> Unit
         }
     }
 
@@ -98,6 +109,7 @@ class AnimeViewModel : ViewModel() {
             AnimeSubTab.HOME -> loadHome()
             AnimeSubTab.SCHEDULE -> loadWeekData()
             AnimeSubTab.SEARCH -> if (_uiState.value.searchQuery.isNotBlank()) search()
+            AnimeSubTab.FAVORITES, AnimeSubTab.HISTORY -> Unit
         }
     }
 
@@ -200,17 +212,18 @@ class AnimeViewModel : ViewModel() {
         }
     }
 
-    fun openDetail(item: AnimeItem) {
+    fun openDetail(item: AnimeItem, sourceId: AnimeSourceId = _uiState.value.activeSource) {
         _uiState.update {
             it.copy(
                 selectedAnimeItem = item,
+                selectedAnimeSource = sourceId,
                 animeDetail = null,
                 isDetailLoading = true,
                 detailError = null
             )
         }
         viewModelScope.launch {
-            runCatching { repository.getAnimeDetail(item.detailUrl) }
+            runCatching { repository.getAnimeDetail(item.detailUrl, sourceId) }
                 .onSuccess { detail ->
                     _uiState.update {
                         it.copy(isDetailLoading = false, animeDetail = detail)
@@ -239,15 +252,50 @@ class AnimeViewModel : ViewModel() {
         }
     }
 
+    // ==================== 收藏与播放记录 ====================
+
+    fun toggleFavorite(item: AnimeItem, detail: AnimeDetail? = null) {
+        val sourceId = _uiState.value.selectedAnimeSource
+        val enrichedItem = item.copy(
+            title = detail?.title?.ifBlank { item.title } ?: item.title,
+            imgUrl = detail?.imgUrl?.ifBlank { item.imgUrl } ?: item.imgUrl
+        )
+        val added = repository.toggleFavorite(sourceId, enrichedItem)
+        _uiState.update {
+            it.copy(toastMessage = if (added) "已加入收藏" else "已取消收藏")
+        }
+    }
+
+    fun removeFavorite(fav: AnimeFavorite) {
+        repository.removeFavorite(fav.sourceId, fav.detailUrl)
+        _uiState.update { it.copy(toastMessage = "已取消收藏：${fav.title}") }
+    }
+
+    fun removeHistory(entry: AnimeHistoryItem) {
+        repository.removeHistory(entry.sourceId, entry.detailUrl)
+    }
+
+    fun clearHistory() {
+        repository.clearHistory()
+        _uiState.update { it.copy(toastMessage = "已清空播放记录") }
+    }
+
     fun playEpisode(
+        animeItem: AnimeItem,
         animeTitle: String,
         episode: AnimeEpisode,
+        sourceId: AnimeSourceId = _uiState.value.selectedAnimeSource,
         onReadyToPlay: (VideoPlayRequest) -> Unit
     ) {
         _uiState.update { it.copy(resolvingEpisodeName = episode.name) }
         viewModelScope.launch {
-            runCatching { repository.getVideoStream(episode.url) }
+            runCatching { repository.getVideoStream(episode.url, sourceId) }
                 .onSuccess { stream ->
+                    repository.recordHistory(
+                        sourceId = sourceId,
+                        item = animeItem.copy(title = animeTitle),
+                        episode = episode
+                    )
                     _uiState.update { it.copy(resolvingEpisodeName = null) }
                     onReadyToPlay(
                         VideoPlayRequest(
@@ -266,6 +314,20 @@ class AnimeViewModel : ViewModel() {
                     }
                 }
         }
+    }
+
+    fun resumeHistory(
+        entry: AnimeHistoryItem,
+        onReadyToPlay: (VideoPlayRequest) -> Unit
+    ) {
+        val sourceId = entry.resolveSource()
+        playEpisode(
+            animeItem = entry.toAnimeItem(),
+            animeTitle = entry.title,
+            episode = AnimeEpisode(name = entry.lastEpisodeName, url = entry.lastEpisodeUrl),
+            sourceId = sourceId,
+            onReadyToPlay = onReadyToPlay
+        )
     }
 
     fun consumeToast() {
