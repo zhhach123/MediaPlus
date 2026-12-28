@@ -5,6 +5,7 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.zhhach.mediaplus.core.analytics.UmamiAnalytics
 import com.zhhach.mediaplus.core.cast.DlnaCastManager
 import com.zhhach.mediaplus.core.download.AppDownloadManager
 import com.zhhach.mediaplus.core.download.VideoCacheDownloadManager
@@ -33,6 +34,7 @@ class MediaPlusApp : Application(), SingletonImageLoader.Factory {
     val appDownloadManager: AppDownloadManager by lazy { AppDownloadManager(this) }
     val videoCacheDownloadManager: VideoCacheDownloadManager by lazy { VideoCacheDownloadManager(this) }
     val pgyerUpdateManager: PgyerUpdateManager by lazy { PgyerUpdateManager(this) }
+    val umamiAnalytics: UmamiAnalytics by lazy { UmamiAnalytics(this) }
 
     override fun onCreate() {
         super.onCreate()

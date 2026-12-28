@@ -72,12 +72,18 @@ private fun MediaPlusRoot() {
     val movieViewModel: MovieViewModel = viewModel()
     val musicViewModel: MusicViewModel = viewModel()
     val updateManager = remember { MediaPlusApp.getInstance().pgyerUpdateManager }
+    val analytics = remember { MediaPlusApp.getInstance().umamiAnalytics }
 
-    // Startup silent update check via Pgyer API v2
+    // Startup silent update check via Pgyer API v2 & anonymous Umami usage ping
     LaunchedEffect(Unit) {
+        analytics.trackAppLaunch()
         if (updateManager.isConfigured()) {
             updateManager.checkForUpdate(silent = true)
         }
+    }
+
+    LaunchedEffect(activeModule) {
+        analytics.trackTabOncePerSession(activeModule.name)
     }
 
     if (activeVideoRequest != null) {

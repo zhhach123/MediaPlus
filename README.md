@@ -15,7 +15,7 @@
 
 ## 下载安装
 
-前往 [GitHub Releases](https://github.com/zhhach123/MediaPlus/releases/latest) 直接下载 `MediaPlus-v1.4.apk` 安装（支持 Android 9.0+ / API 28+）。
+前往 [GitHub Releases](https://github.com/zhhach123/MediaPlus/releases/latest) 直接下载最新版 APK 安装（支持 Android 9.0+ / API 28+）。
 
 ## 功能特性
 

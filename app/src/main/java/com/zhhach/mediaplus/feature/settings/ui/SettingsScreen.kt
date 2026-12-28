@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Code
@@ -109,6 +110,7 @@ fun SettingsScreen(
     val animeRepo = app.animeRepository
     val musicRepo = app.musicRepository
     val updateManager = app.pgyerUpdateManager
+    val analytics = app.umamiAnalytics
     val scope = rememberCoroutineScope()
 
     // Trigger recomposition whenever a setting is modified
@@ -168,6 +170,7 @@ fun SettingsScreen(
     val sdCardInfo = remember(refreshTick) { torrentEngine.getSdCardStorageInfo() }
     var allowAdultSources by remember { mutableStateOf(magnetSearchRepo.isAllowAdultSources()) }
     var m3u8AdFilterEnabled by remember { mutableStateOf(M3u8AdFilterPrefs.isEnabled(context)) }
+    var analyticsEnabled by remember { mutableStateOf(analytics.isEnabled()) }
     val customOnlineMovieUrl = remember(refreshTick) { onlineMovieRepo.getCustomApiUrl() }
     val customOnlineMovieName = remember(refreshTick) { onlineMovieRepo.getCustomSourceName() }
     val libvioDomain = remember(refreshTick) { libvioRepo.getBaseUrl() }
@@ -356,6 +359,22 @@ fun SettingsScreen(
         // ==================== 4. 反馈与项目 ====================
         item {
             SettingsSectionCard(title = "反馈与项目") {
+                SettingsSwitchRowItem(
+                    icon = Icons.Rounded.Analytics,
+                    title = "匿名使用统计",
+                    subtitle = "仅上报随机匿名 ID、版本号与页面分布，用于统计装机量与活跃度，不收集搜索或观看记录",
+                    checked = analyticsEnabled,
+                    onCheckedChange = { enabled ->
+                        analyticsEnabled = enabled
+                        analytics.setEnabled(enabled)
+                        Toast.makeText(
+                            context,
+                            if (enabled) "已开启匿名使用统计" else "已关闭匿名使用统计",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
                 SettingsRowItem(
                     icon = Icons.Rounded.Feedback,
                     title = "意见反馈",
