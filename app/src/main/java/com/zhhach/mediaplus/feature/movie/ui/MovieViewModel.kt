@@ -862,6 +862,25 @@ class MovieViewModel : ViewModel() {
         }
     }
 
+    fun getActiveTrackerCount(): Int = torrentEngine.getActiveTrackerCount()
+
+    fun boostTorrentTask(infoHash: String) {
+        _uiState.update { it.copy(toastMessage = "正在更新高速 Tracker 并重新宣告节点...") }
+        viewModelScope.launch {
+            runCatching { torrentEngine.boostTask(infoHash) }
+                .onSuccess { count ->
+                    _uiState.update {
+                        it.copy(toastMessage = "已注入 $count 个高速 Tracker 并触发 DHT/节点重连")
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(toastMessage = "加速重连失败：${err.localizedMessage ?: "未知错误"}")
+                    }
+                }
+        }
+    }
+
     fun removeTask(infoHash: String, deleteFiles: Boolean = true) {
         if (_uiState.value.bufferingHash.equals(infoHash, ignoreCase = true)) {
             _uiState.update { it.copy(bufferingHash = null) }

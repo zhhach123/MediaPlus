@@ -21,12 +21,12 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -96,6 +96,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -300,6 +301,8 @@ fun VideoPlayerScreen(
         val originalCutoutMode = window?.attributes?.layoutInDisplayCutoutMode
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = false
+            controller.isAppearanceLightNavigationBars = false
             if (isFullscreen) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -315,7 +318,8 @@ fun VideoPlayerScreen(
                 controller.hide(WindowInsetsCompat.Type.systemBars())
             } else {
                 isLocked = false
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                // Actively return to portrait so exiting fullscreen never stalls in landscape
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
@@ -338,16 +342,22 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Restore brightness, orientation & system bars when leaving player completely
+    // Restore brightness, orientation, bar appearance & system bars when leaving player completely
     DisposableEffect(Unit) {
+        val window = activity?.window
+        val origController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val origLightStatus = origController?.isAppearanceLightStatusBars
+        val origLightNav = origController?.isAppearanceLightNavigationBars
         onDispose {
             if (activity != null) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                val window = activity.window
-                val attrs = window.attributes
+                val win = activity.window
+                val attrs = win.attributes
                 attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                window.attributes = attrs
-                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                win.attributes = attrs
+                val controller = WindowCompat.getInsetsController(win, win.decorView)
+                if (origLightStatus != null) controller.isAppearanceLightStatusBars = origLightStatus
+                if (origLightNav != null) controller.isAppearanceLightNavigationBars = origLightNav
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
@@ -441,23 +451,33 @@ fun VideoPlayerScreen(
     val topBottomEdgeGuardPx = with(density) { (if (isFullscreen) 30.dp else 16.dp).toPx() }
     val dragSlopPx = with(density) { 10.dp.toPx() }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
     ) {
-        // Video viewport — full-bleed in fullscreen, 16:9 in portrait; controls overlay on top and auto-hide
-        Box(
-            modifier = if (isFullscreen) {
-                Modifier.fillMaxSize()
-            } else {
-                Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-            },
-            contentAlignment = Alignment.Center
+        // Bound non-fullscreen height strictly to viewport height so landscape/split-screen/rotation frames
+        // never overflow above y = 0 or clip the top/bottom control bars.
+        val portraitVideoHeight = (maxWidth * 9f / 16f)
+            .coerceAtMost(maxHeight * 0.56f)
+            .coerceAtLeast(180.dp)
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
         ) {
+            // Video viewport — full-bleed in fullscreen, bounded 16:9 in portrait; controls overlay on top and auto-hide
+            Box(
+                modifier = (if (isFullscreen) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .height(portraitVideoHeight)
+                }).clipToBounds(),
+                contentAlignment = Alignment.Center
+            ) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -1280,6 +1300,7 @@ fun VideoPlayerScreen(
                     )
                 }
             }
+        }
         }
     }
 

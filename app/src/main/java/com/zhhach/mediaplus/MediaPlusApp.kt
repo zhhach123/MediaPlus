@@ -14,6 +14,7 @@ import com.zhhach.mediaplus.core.player.AudioPlayerManager
 import com.zhhach.mediaplus.core.torrent.TorrentEngine
 import com.zhhach.mediaplus.core.update.PgyerUpdateManager
 import com.zhhach.mediaplus.feature.anime.data.AnimeRepository
+import com.zhhach.mediaplus.feature.catalog.data.CatalogRepository
 import com.zhhach.mediaplus.feature.movie.data.LibvioRepository
 import com.zhhach.mediaplus.feature.movie.data.MagnetSearchRepository
 import com.zhhach.mediaplus.feature.movie.data.OnlineMovieRepository
@@ -25,6 +26,7 @@ class MediaPlusApp : Application(), SingletonImageLoader.Factory {
     val musicRepository: MusicRepository by lazy { MusicRepository(this) }
     val musicPlaylistRepository: MusicPlaylistRepository by lazy { MusicPlaylistRepository(this) }
     val animeRepository: AnimeRepository by lazy { AnimeRepository(this) }
+    val catalogRepository: CatalogRepository by lazy { CatalogRepository(this) }
     val magnetSearchRepository: MagnetSearchRepository by lazy { MagnetSearchRepository(this) }
     val libvioRepository: LibvioRepository by lazy { LibvioRepository(this) }
     val onlineMovieRepository: OnlineMovieRepository by lazy { OnlineMovieRepository(this) }
@@ -50,8 +52,12 @@ class MediaPlusApp : Application(), SingletonImageLoader.Factory {
                 if (original.header("User-Agent") == null) {
                     builder.header("User-Agent", HttpClient.DEFAULT_USER_AGENT)
                 }
-                if (host.endsWith("doubanio.com") && original.header("Referer") == null) {
-                    builder.header("Referer", "https://movie.douban.com/")
+                if (original.header("Referer") == null) {
+                    when {
+                        host.endsWith("doubanio.com") -> builder.header("Referer", "https://movie.douban.com/")
+                        host.endsWith("jdbstatic.com") -> builder.header("Referer", "https://javdb.com/")
+                        host.endsWith("dmm.co.jp") -> builder.header("Referer", "https://www.dmm.co.jp/")
+                    }
                 }
                 chain.proceed(builder.build())
             }

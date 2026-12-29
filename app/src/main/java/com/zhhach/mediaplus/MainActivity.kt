@@ -31,6 +31,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zhhach.mediaplus.core.update.AppUpdateHost
 import com.zhhach.mediaplus.feature.anime.ui.AnimeScreen
 import com.zhhach.mediaplus.feature.anime.ui.AnimeViewModel
+import com.zhhach.mediaplus.feature.catalog.ui.CatalogScreen
+import com.zhhach.mediaplus.feature.catalog.ui.CatalogViewModel
 import com.zhhach.mediaplus.feature.movie.ui.MovieScreen
 import com.zhhach.mediaplus.feature.movie.ui.MovieViewModel
 import com.zhhach.mediaplus.feature.music.ui.MiniAudioPlayerBar
@@ -67,14 +69,15 @@ private fun MediaPlusRoot() {
     var activeModule by rememberSaveable { mutableStateOf(MediaModule.MOVIE) }
     var activeVideoRequest by remember { mutableStateOf<VideoPlayRequest?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showLocalIndex by remember { mutableStateOf(false) }
 
     val animeViewModel: AnimeViewModel = viewModel()
     val movieViewModel: MovieViewModel = viewModel()
     val musicViewModel: MusicViewModel = viewModel()
+    val catalogViewModel: CatalogViewModel = viewModel()
     val updateManager = remember { MediaPlusApp.getInstance().pgyerUpdateManager }
     val analytics = remember { MediaPlusApp.getInstance().umamiAnalytics }
 
-    // Startup silent update check via Pgyer API v2 & anonymous Umami usage ping
     LaunchedEffect(Unit) {
         analytics.trackAppLaunch()
         if (updateManager.isConfigured()) {
@@ -95,6 +98,33 @@ private fun MediaPlusRoot() {
         return
     }
 
+    if (showLocalIndex) {
+        BackHandler { showLocalIndex = false }
+        Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+            CatalogScreen(
+                viewModel = catalogViewModel,
+                onBack = { showLocalIndex = false },
+                onStreamMagnet = { magnet, title ->
+                    showLocalIndex = false
+                    showSettings = false
+                    activeModule = MediaModule.MOVIE
+                    movieViewModel.startOnlineStream(magnet, title)
+                },
+                onDownloadMagnet = { magnet, title ->
+                    movieViewModel.startDownload(magnet, title)
+                },
+                onSearchMagnetByCode = { code ->
+                    showLocalIndex = false
+                    showSettings = false
+                    activeModule = MediaModule.MOVIE
+                    movieViewModel.search(customQuery = code)
+                },
+                modifier = Modifier.padding(innerPadding)
+            )
+        }
+        return
+    }
+
     if (showSettings) {
         BackHandler { showSettings = false }
         Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
@@ -104,6 +134,7 @@ private fun MediaPlusRoot() {
                 onAllowAdultChanged = { movieViewModel.syncAllowAdultSources() },
                 onLibvioDomainChanged = { movieViewModel.syncLibvioDomainAndReload() },
                 onAnimeDomainChanged = { animeViewModel.loadHome() },
+                onOpenLocalIndex = { showLocalIndex = true },
                 modifier = Modifier.padding(innerPadding)
             )
         }

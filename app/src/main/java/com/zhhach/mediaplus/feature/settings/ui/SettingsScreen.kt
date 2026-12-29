@@ -3,6 +3,7 @@ package com.zhhach.mediaplus.feature.settings.ui
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -97,6 +98,7 @@ fun SettingsScreen(
     onAllowAdultChanged: () -> Unit,
     onLibvioDomainChanged: () -> Unit,
     onAnimeDomainChanged: () -> Unit,
+    onOpenLocalIndex: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -169,6 +171,7 @@ fun SettingsScreen(
     val hasCustomTorrentExport = remember(refreshTick) { torrentEngine.hasCustomExportFolder() }
     val sdCardInfo = remember(refreshTick) { torrentEngine.getSdCardStorageInfo() }
     var allowAdultSources by remember { mutableStateOf(magnetSearchRepo.isAllowAdultSources()) }
+    val adultToggleTimes = remember { mutableListOf<Long>() }
     var m3u8AdFilterEnabled by remember { mutableStateOf(M3u8AdFilterPrefs.isEnabled(context)) }
     var analyticsEnabled by remember { mutableStateOf(analytics.isEnabled()) }
     val customOnlineMovieUrl = remember(refreshTick) { onlineMovieRepo.getCustomApiUrl() }
@@ -270,11 +273,20 @@ fun SettingsScreen(
                         allowAdultSources = enabled
                         magnetSearchRepo.setAllowAdultSources(enabled)
                         onAllowAdultChanged()
-                        Toast.makeText(
-                            context,
-                            if (enabled) "已开启成人源" else "已关闭成人源",
-                            Toast.LENGTH_SHORT
-                        ).show()
+
+                        val now = SystemClock.elapsedRealtime()
+                        adultToggleTimes.removeAll { now - it > 8_000L }
+                        adultToggleTimes.add(now)
+                        if (adultToggleTimes.size >= 5) {
+                            adultToggleTimes.clear()
+                            onOpenLocalIndex()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                if (enabled) "已开启成人源" else "已关闭成人源",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))

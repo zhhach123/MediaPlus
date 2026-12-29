@@ -30,8 +30,8 @@ android {
         applicationId = "com.zhhach.mediaplus"
         minSdk = 28
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PGYER_API_KEY", "\"${secretValue("pgyer.apiKey", "PGYER_API_KEY")}\"")

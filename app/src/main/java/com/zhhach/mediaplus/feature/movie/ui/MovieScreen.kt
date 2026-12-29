@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
@@ -362,8 +363,17 @@ fun MovieScreen(
                         }
                     },
                     onTogglePause = viewModel::togglePause,
+                    onBoost = viewModel::boostTorrentTask,
+                    onOpenExternal = { task ->
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, task.magnetUri.toUri()))
+                        }.onFailure {
+                            Toast.makeText(context, "未检测到外部磁力/BT应用", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onExport = { viewModel.exportTaskToDownloads(it.infoHash) },
-                    onRemove = { viewModel.removeTask(it.infoHash, deleteFiles = true) }
+                    onRemove = { viewModel.removeTask(it.infoHash, deleteFiles = true) },
+                    trackerCount = viewModel.getActiveTrackerCount()
                 )
             }
         }
@@ -729,8 +739,11 @@ private fun TorrentTasksTab(
     onDeleteCachedVideo: (String) -> Unit,
     onPlay: (TorrentTask) -> Unit,
     onTogglePause: (String) -> Unit,
+    onBoost: (String) -> Unit,
+    onOpenExternal: (TorrentTask) -> Unit,
     onExport: (TorrentTask) -> Unit,
-    onRemove: (TorrentTask) -> Unit
+    onRemove: (TorrentTask) -> Unit,
+    trackerCount: Int
 ) {
     if (tasks.isEmpty() && videoCacheTasks.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -827,7 +840,7 @@ private fun TorrentTasksTab(
         if (tasks.isNotEmpty()) {
             item(key = "section_torrent_tasks") {
                 Text(
-                    text = "磁力 / BT 任务 (${tasks.size})",
+                    text = "磁力 / BT 任务 (${tasks.size}) · 已加载 $trackerCount 个高速 Tracker",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
@@ -936,6 +949,22 @@ private fun TorrentTasksTab(
                             }
                         }
                         Spacer(modifier = Modifier.weight(1f))
+                        if (task.state != TorrentTaskState.COMPLETED) {
+                            IconButton(onClick = { onBoost(task.infoHash) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Bolt,
+                                    contentDescription = "更新 Tracker 并加速重连",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            IconButton(onClick = { onOpenExternal(task) }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "用外部下载器打开",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         IconButton(onClick = { onRemove(task) }) {
                             Icon(
                                 imageVector = Icons.Rounded.Delete,

@@ -27,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.libtorrent4j.AlertListener
+import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
@@ -83,13 +84,22 @@ class TorrentEngine(private val appContext: Context) {
         private const val KEY_STORAGE_LOCATION = "storage_location_v2"
         private const val KEY_SUBDIR = "subdir"
         private const val KEY_CUSTOM_EXPORT_TREE_URI = "custom_export_tree_uri"
+        private const val SESSION_STATE_FILE = "torrent_session_state.dat"
+        private const val STATE_SAVE_INTERVAL_MS = 60_000L
         const val DEFAULT_SUBDIR = "torrents"
     }
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val trackerListManager = TrackerListManager(appContext)
+    private val sessionStateFile = File(appContext.filesDir, SESSION_STATE_FILE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startLock = Any()
     private val nativeLock = Any()
+    private val keepAliveActive = AtomicBoolean(false)
+    @Volatile
+    private var lastStateSaveAtMs = 0L
+
+    fun getActiveTrackerCount(): Int = trackerListManager.getActiveTrackers().size
 
     fun getStorageLocation(): TorrentStorageLocation {
         val name = prefs.getString(KEY_STORAGE_LOCATION, TorrentStorageLocation.APP_INTERNAL_FILES.name)
@@ -294,21 +304,8 @@ class TorrentEngine(private val appContext: Context) {
         synchronized(startLock) {
             if (started.get()) return
             try {
-                val sp = SettingsPack().apply {
-                    activeDownloads(3)
-                    activeSeeds(1)
-                    activeLimit(6)
-                    connectionsLimit(100)
-                    // Keep file descriptors & native disk I/O conservative for mobile stability
-                    setInteger(settings_pack.int_types.file_pool_size.swigValue(), 16)
-                    setInteger(settings_pack.int_types.aio_threads.swigValue(), 2)
-                    setInteger(settings_pack.int_types.checking_mem_usage.swigValue(), 64)
-                    setInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue(), 8 * 1024 * 1024)
-                    setString(
-                        settings_pack.string_types.dht_bootstrap_nodes.swigValue(),
-                        "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.aelitis.com:6881"
-                    )
-                }
+                val sp = buildHighSpeedSettingsPack()
+                val sessionParams = loadSessionParamsWithSettings(sp)
                 sessionManager.addListener(object : AlertListener {
                     override fun types(): IntArray = intArrayOf(
                         AlertType.METADATA_RECEIVED.swig(),
@@ -325,7 +322,12 @@ class TorrentEngine(private val appContext: Context) {
                                 }
 
                                 is TorrentFinishedAlert -> {
-                                    scope.launch { runCatching { refreshAllTasks() } }
+                                    scope.launch {
+                                        runCatching {
+                                            refreshAllTasks()
+                                            saveSessionStateSafely()
+                                        }
+                                    }
                                 }
 
                                 is TorrentErrorAlert -> {
@@ -340,18 +342,170 @@ class TorrentEngine(private val appContext: Context) {
                         }
                     }
                 })
-                sessionManager.start(SessionParams(sp))
+                sessionManager.start(sessionParams)
                 if (!sessionManager.isDhtRunning) {
                     sessionManager.startDht()
                 }
                 httpServer.start()
                 started.set(true)
+                lastStateSaveAtMs = System.currentTimeMillis()
                 startPollingLoop()
+                // Refresh live public trackers asynchronously and inject into any active tasks
+                scope.launch {
+                    val beforeCount = trackerListManager.getActiveTrackers().size
+                    val afterCount = runCatching { trackerListManager.refreshIfNeeded(force = false) }
+                        .getOrDefault(beforeCount)
+                    if (afterCount > 0 && activeEntries.isNotEmpty()) {
+                        injectActiveTrackersToAllTasks()
+                    }
+                }
             } catch (t: Throwable) {
                 started.set(false)
                 throw t
             }
         }
+    }
+
+    private fun buildHighSpeedSettingsPack(): SettingsPack = SettingsPack().apply {
+        activeDownloads(4)
+        activeSeeds(2)
+        activeLimit(8)
+        connectionsLimit(300)
+
+        // Announce concurrently to ALL trackers & tiers (critical for fast peer discovery)
+        setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
+        setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
+        setBoolean(settings_pack.bool_types.prefer_udp_trackers.swigValue(), true)
+        setBoolean(settings_pack.bool_types.validate_https_trackers.swigValue(), false)
+
+        // Enable full peer discovery & NAT traversal
+        setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
+        setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
+        setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
+        setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
+        setBoolean(settings_pack.bool_types.dht_aggressive_lookups.swigValue(), true)
+        setBoolean(settings_pack.bool_types.dht_extended_routing_table.swigValue(), true)
+
+        // Prefer TCP bandwidth over uTP so ISP UDP QOS doesn't throttle downloads
+        setBoolean(settings_pack.bool_types.enable_outgoing_tcp.swigValue(), true)
+        setBoolean(settings_pack.bool_types.enable_incoming_tcp.swigValue(), true)
+        setBoolean(settings_pack.bool_types.enable_outgoing_utp.swigValue(), true)
+        setBoolean(settings_pack.bool_types.enable_incoming_utp.swigValue(), true)
+        setBoolean(settings_pack.bool_types.allow_multiple_connections_per_ip.swigValue(), true)
+        setBoolean(settings_pack.bool_types.rate_limit_ip_overhead.swigValue(), false)
+        setBoolean(settings_pack.bool_types.prioritize_partial_pieces.swigValue(), true)
+        setBoolean(settings_pack.bool_types.strict_end_game_mode.swigValue(), true)
+
+        setInteger(
+            settings_pack.int_types.mixed_mode_algorithm.swigValue(),
+            settings_pack.bandwidth_mixed_algo_t.prefer_tcp.swigValue()
+        )
+        setInteger(
+            settings_pack.int_types.out_enc_policy.swigValue(),
+            settings_pack.enc_policy.pe_enabled.swigValue()
+        )
+        setInteger(
+            settings_pack.int_types.in_enc_policy.swigValue(),
+            settings_pack.enc_policy.pe_enabled.swigValue()
+        )
+        setInteger(
+            settings_pack.int_types.allowed_enc_level.swigValue(),
+            settings_pack.enc_level.pe_both.swigValue()
+        )
+
+        // Aggressive peer connection, tracker concurrency & request pipelining
+        setInteger(settings_pack.int_types.connection_speed.swigValue(), 80)
+        setInteger(settings_pack.int_types.torrent_connect_boost.swigValue(), 60)
+        setInteger(settings_pack.int_types.num_want.swigValue(), 200)
+        setInteger(settings_pack.int_types.max_peerlist_size.swigValue(), 3000)
+        setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 1500)
+        setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), 1000)
+        setInteger(settings_pack.int_types.request_queue_time.swigValue(), 3)
+        setInteger(settings_pack.int_types.whole_pieces_threshold.swigValue(), 20)
+        setInteger(settings_pack.int_types.max_concurrent_http_announces.swigValue(), 50)
+        setInteger(settings_pack.int_types.tracker_completion_timeout.swigValue(), 15)
+        setInteger(settings_pack.int_types.tracker_receive_timeout.swigValue(), 10)
+        setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), 7)
+        setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), 16)
+        setInteger(settings_pack.int_types.dht_upload_rate_limit.swigValue(), 20_000)
+        setInteger(settings_pack.int_types.dht_search_branching.swigValue(), 8)
+
+        // Balanced disk I/O for fast internal/SD storage while staying memory-safe on mobile
+        setInteger(settings_pack.int_types.file_pool_size.swigValue(), 32)
+        setInteger(settings_pack.int_types.aio_threads.swigValue(), 4)
+        setInteger(settings_pack.int_types.checking_mem_usage.swigValue(), 128)
+        setInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue(), 24 * 1024 * 1024)
+        setString(
+            settings_pack.string_types.dht_bootstrap_nodes.swigValue(),
+            "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.aelitis.com:6881,dht.libtorrent.org:25401,router.bitcomet.com:6881"
+        )
+    }
+
+    private fun loadSessionParamsWithSettings(sp: SettingsPack): SessionParams {
+        if (sessionStateFile.exists() && sessionStateFile.length() in 1L..2_000_000L) {
+            val restored = runCatching {
+                SessionParams(sessionStateFile).apply { settings = sp }
+            }.getOrNull()
+            if (restored != null) return restored
+        }
+        return SessionParams(sp)
+    }
+
+    private fun saveSessionStateSafely() {
+        if (!started.get()) return
+        val bytes = synchronized(nativeLock) {
+            runCatching { sessionManager.saveState() }.getOrNull()
+        } ?: return
+        if (bytes.isEmpty()) return
+        runCatching {
+            val tmp = File(sessionStateFile.parentFile, "${sessionStateFile.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (sessionStateFile.exists()) sessionStateFile.delete()
+            tmp.renameTo(sessionStateFile)
+            lastStateSaveAtMs = System.currentTimeMillis()
+        }
+    }
+
+    private fun injectTrackersAndAnnounceUnsafe(handle: TorrentHandle) {
+        if (!handle.isValid) return
+        val trackers = trackerListManager.getActiveTrackers()
+        for (url in trackers) {
+            runCatching { handle.addTracker(AnnounceEntry(url)) }
+        }
+        runCatching { handle.forceReannounce() }
+        runCatching { handle.forceDHTAnnounce() }
+        runCatching { handle.forceLSDAnnounce() }
+    }
+
+    private fun injectActiveTrackersToAllTasks() {
+        if (!started.get()) return
+        synchronized(nativeLock) {
+            for (hash in activeEntries.keys) {
+                findHandleUnsafe(hash)?.let { handle ->
+                    injectTrackersAndAnnounceUnsafe(handle)
+                }
+            }
+        }
+    }
+
+    /**
+     * Forces a fresh tracker list update (if needed), injects all active trackers into the given
+     * task, and triggers immediate Tracker / DHT / LSD re-announcements to accelerate peer discovery.
+     */
+    suspend fun boostTask(infoHash: String): Int = withContext(Dispatchers.IO) {
+        ensureStarted()
+        val count = runCatching { trackerListManager.refreshIfNeeded(force = true) }
+            .getOrDefault(trackerListManager.getActiveTrackers().size)
+        val hash = infoHash.lowercase()
+        synchronized(nativeLock) {
+            findHandleUnsafe(hash)?.let { handle ->
+                if (handle.isValid) {
+                    injectTrackersAndAnnounceUnsafe(handle)
+                }
+            }
+        }
+        refreshAllTasks()
+        count
     }
 
     /**
@@ -375,6 +529,7 @@ class TorrentEngine(private val appContext: Context) {
                             handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
                         }
                         handle.resume()
+                        injectTrackersAndAnnounceUnsafe(handle)
                         configureMetadataIfNeededUnsafe(hash, handle)
                     }
                 }
@@ -399,6 +554,9 @@ class TorrentEngine(private val appContext: Context) {
         }
         synchronized(nativeLock) {
             sessionManager.download(enriched, taskDir, flags)
+            findHandleUnsafe(hash)?.let { handle ->
+                injectTrackersAndAnnounceUnsafe(handle)
+            }
         }
         refreshAllTasks()
         return hash
@@ -662,6 +820,9 @@ class TorrentEngine(private val appContext: Context) {
         scope.launch {
             while (isActive) {
                 runCatching { refreshAllTasks() }
+                if (System.currentTimeMillis() - lastStateSaveAtMs >= STATE_SAVE_INTERVAL_MS) {
+                    runCatching { saveSessionStateSafely() }
+                }
                 delay(1000)
             }
         }
@@ -719,9 +880,28 @@ class TorrentEngine(private val appContext: Context) {
             }
         }
         _tasks.update { list }
+        syncForegroundKeepAlive(list)
+    }
+
+    private fun syncForegroundKeepAlive(tasks: List<TorrentTask>) {
+        val hasActive = tasks.any { task ->
+            task.state == TorrentTaskState.FETCHING_METADATA ||
+                task.state == TorrentTaskState.BUFFERING ||
+                task.state == TorrentTaskState.READY_TO_STREAM ||
+                task.state == TorrentTaskState.DOWNLOADING
+        }
+        if (hasActive && keepAliveActive.compareAndSet(false, true)) {
+            TorrentDownloadService.start(appContext)
+        } else if (!hasActive && keepAliveActive.compareAndSet(true, false)) {
+            TorrentDownloadService.stop(appContext)
+        }
     }
 
     fun shutdown() {
+        if (keepAliveActive.compareAndSet(true, false)) {
+            TorrentDownloadService.stop(appContext)
+        }
+        saveSessionStateSafely()
         httpServer.stop()
         if (started.compareAndSet(true, false)) {
             synchronized(nativeLock) {

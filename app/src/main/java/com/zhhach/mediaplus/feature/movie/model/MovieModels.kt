@@ -59,19 +59,47 @@ data class TorrentTask(
 object MagnetUtils {
     val PUBLIC_TRACKERS = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
+        "http://tracker.opentrackr.org:1337/announce",
         "udp://open.stealth.si:80/announce",
         "udp://tracker.torrent.eu.org:451/announce",
-        "udp://tracker.bittorpw.org:1337/announce",
+        "udp://tracker.bittor.pw:1337/announce",
         "udp://tracker.dler.org:6969/announce",
+        "http://tracker.dler.org:6969/announce",
         "udp://exodus.desync.com:6969/announce",
         "udp://open.demonii.com:1337/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://opentracker.io:6969/announce",
+        "udp://tracker.tiny-vps.com:6969/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://tracker.theoks.net:6969/announce",
+        "udp://tracker-udp.gbitt.info:80/announce",
+        "udp://p4p.arenabg.com:1337/announce",
+        "udp://tracker.tryhackx.org:6969/announce",
         "http://nyaa.tracker.wf:7777/announce",
-        "http://tracker.opentrackr.org:1337/announce"
+        "http://tracker.bt4g.com:2095/announce",
+        "http://tracker.files.fm:6969/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "https://tracker.gbitt.info:443/announce",
+        "https://tracker.lilithraws.org:443/announce",
+        "http://t.nyaatracker.com:80/announce"
     )
+
+    @Volatile
+    private var dynamicTrackers: List<String> = PUBLIC_TRACKERS
+
+    fun activeTrackers(): List<String> = dynamicTrackers
+
+    fun updateDynamicTrackers(trackers: List<String>) {
+        if (trackers.isNotEmpty()) {
+            dynamicTrackers = trackers.distinct()
+        }
+    }
 
     private val btihRegex = Regex("""btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})""", RegexOption.IGNORE_CASE)
     private val hex40Regex = Regex("""^[a-fA-F0-9]{40}$""")
     private val base32Regex = Regex("""^[a-zA-Z2-7]{32}$""")
+    private val trackerParamRegex = Regex("""(?:^|[?&])tr=([^&]+)""", RegexOption.IGNORE_CASE)
 
     /**
      * Extracts a 40-char lowercase hexadecimal InfoHash from a magnet URI, raw hex hash,
@@ -115,7 +143,7 @@ object MagnetUtils {
     fun buildMagnetUri(infoHash: String, displayName: String): String {
         val hexHash = extractInfoHash(infoHash).ifBlank { infoHash.lowercase() }
         val encodedName = runCatching { URLEncoder.encode(displayName, "UTF-8") }.getOrDefault(displayName)
-        val trackerParams = PUBLIC_TRACKERS.joinToString("") { tracker ->
+        val trackerParams = dynamicTrackers.joinToString("") { tracker ->
             "&tr=${runCatching { URLEncoder.encode(tracker, "UTF-8") }.getOrDefault(tracker)}"
         }
         return "magnet:?xt=urn:btih:$hexHash&dn=$encodedName$trackerParams"
@@ -130,8 +158,18 @@ object MagnetUtils {
             val hex = if (base32Regex.matches(raw)) base32ToHex(raw) else raw.lowercase()
             "btih:$hex"
         }
-        if (normalized.contains("&tr=", ignoreCase = true)) return normalized
-        val trackerParams = PUBLIC_TRACKERS.joinToString("") { tracker ->
+        // Collect already-present trackers so we always merge fresh public trackers instead of skipping
+        val existingTrackers = trackerParamRegex.findAll(normalized)
+            .map { m ->
+                runCatching { java.net.URLDecoder.decode(m.groupValues[1], "UTF-8") }
+                    .getOrDefault(m.groupValues[1])
+                    .trim()
+                    .lowercase()
+            }
+            .toHashSet()
+        val missingTrackers = dynamicTrackers.filter { it.trim().lowercase() !in existingTrackers }
+        if (missingTrackers.isEmpty()) return normalized
+        val trackerParams = missingTrackers.joinToString("") { tracker ->
             "&tr=${runCatching { URLEncoder.encode(tracker, "UTF-8") }.getOrDefault(tracker)}"
         }
         return "$normalized$trackerParams"
