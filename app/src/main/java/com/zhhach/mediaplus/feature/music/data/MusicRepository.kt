@@ -9,6 +9,11 @@ import com.zhhach.mediaplus.feature.music.model.MusicQuality
 import com.zhhach.mediaplus.feature.music.model.MusicSearchResult
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 import com.zhhach.mediaplus.feature.music.model.QuarkShareResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -18,10 +23,13 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import okhttp3.Request
 import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Client for https://flac.music.hi.cn/ajax.php (configurable domain).
@@ -35,11 +43,32 @@ class MusicRepository(appContext: Context) {
         private const val PREFS_NAME = "music_source_prefs"
         private const val KEY_BASE_URL = "base_url"
         private const val DEFAULT_COVER = "https://y.qq.com/mediastyle/global/img/album_300.png"
-        private const val URL_CACHE_TTL_MS = 3_600_000L
+        private const val URL_CACHE_TTL_MS = 900_000L // 15 min (avoid stale signed URLs)
+        private const val KUWO_MIN_INTERVAL_MS = 550L
+
+        /**
+         * Known Kuwo placeholder/promo audio filenames returned intermittently by rate-limited
+         * or non-VIP upstream nodes (~75 KB "酷我音乐" default audio).
+         */
+        private val KUWO_DECOY_FILENAMES = setOf(
+            "2044590383.mp3",
+            "212477113.aac"
+        )
+        private val KUWO_DECOY_EXACT_SIZES = setOf(76_979L, 76_766L)
+        private const val MIN_VALID_KUWO_AUDIO_BYTES = 260_000L
     }
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val kuwoThrottleMutex = Mutex()
+    private var lastKuwoRequestAtMs = 0L
+
+    private val probeClient by lazy {
+        HttpClient.client.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
 
     private data class CachedUrl(val url: String, val expiresAt: Long)
     private val urlCache = ConcurrentHashMap<String, CachedUrl>()
@@ -59,15 +88,23 @@ class MusicRepository(appContext: Context) {
         }
     }
 
-    private fun buildHeaders(baseUrl: String): Map<String, String> = mapOf(
-        "Referer" to "$baseUrl/",
-        "Origin" to baseUrl,
-        "X-Requested-With" to "XMLHttpRequest"
-    )
+    private fun buildHeaders(baseUrl: String, noCache: Boolean = false): Map<String, String> = buildMap {
+        put("Referer", "$baseUrl/")
+        put("Origin", baseUrl)
+        put("X-Requested-With", "XMLHttpRequest")
+        if (noCache) {
+            put("Cache-Control", "no-cache")
+            put("Pragma", "no-cache")
+        }
+    }
 
     private fun isMyhkw(platform: String): Boolean = platform.startsWith("myhkw:")
 
-    private suspend fun callAjax(act: String, rawParams: Map<String, String>): JsonObject {
+    private suspend fun callAjax(
+        act: String,
+        rawParams: Map<String, String>,
+        noCache: Boolean = false
+    ): JsonObject {
         val params = rawParams.toMutableMap()
         val platformVal = params["platform"] ?: ""
         if (act == "search" && isMyhkw(platformVal)) {
@@ -75,7 +112,7 @@ class MusicRepository(appContext: Context) {
             params["type"] = platformVal.removePrefix("myhkw:")
         }
         val baseUrl = getBaseUrl()
-        val body = HttpClient.postForm("$baseUrl/ajax.php?act=$act", params, buildHeaders(baseUrl))
+        val body = HttpClient.postForm("$baseUrl/ajax.php?act=$act", params, buildHeaders(baseUrl, noCache))
         return json.parseToJsonElement(body).jsonObject
     }
 
@@ -147,18 +184,128 @@ class MusicRepository(appContext: Context) {
         }
     }
 
+    /**
+     * Resolves a verified playable/downloadable audio URL.
+     *
+     * Guards against Kuwo ("无损 K" / "线路 A") intermittently returning Kuwo's ~75 KB default
+     * placeholder audio (`2044590383.mp3` / `212477113.aac`) by:
+     * 1. Throttling burst requests to reduce upstream node rate-limiting.
+     * 2. Inspecting URL signatures, format matching, and `HEAD` Content-Length before accepting/caching.
+     * 3. Retrying with backoff so the upstream pool rotates to a healthy node.
+     * 4. For preview (`allowFallback = true`), falling back to alternate qualities or NetEase (线路 B).
+     */
     suspend fun resolveAudioUrl(
         song: MusicSong,
         quality: MusicQuality,
-        activePlatform: MusicPlatform
+        activePlatform: MusicPlatform,
+        allowFallback: Boolean = false
     ): String {
-        val cacheKey = "${song.requestSongId}-${quality.format}-${quality.bitrate}"
+        val cacheKey = "${song.platform}-${song.requestSongId}-${quality.format}-${quality.bitrate}"
         val now = System.currentTimeMillis()
         urlCache[cacheKey]?.let { cached ->
-            if (now < cached.expiresAt) return cached.url
+            if (now < cached.expiresAt && !isKnownKuwoDecoyUrl(cached.url, quality)) {
+                return cached.url
+            } else {
+                urlCache.remove(cacheKey)
+            }
         }
 
-        val effectivePlatform = if (song.platform == "myhkw") "myhkw" else song.platform.ifBlank { activePlatform.id }
+        val effectivePlatform = if (song.platform == "myhkw") {
+            "myhkw"
+        } else {
+            song.platform.ifBlank { activePlatform.id }
+        }
+        val isKuwoLike = effectivePlatform == "kuwo" ||
+            (effectivePlatform == "myhkw" && activePlatform == MusicPlatform.MYHKW_KW)
+
+        // Phase 1: Try requested quality with automatic decoy rejection & backoff retries
+        val maxAttempts = if (isKuwoLike) {
+            if (allowFallback) 4 else 6
+        } else {
+            2
+        }
+        val retryDelaysMs = longArrayOf(650L, 1100L, 1600L, 2100L, 2600L)
+        var lastError: Throwable? = null
+        var sawKuwoDecoy = false
+
+        for (attempt in 0 until maxAttempts) {
+            if (attempt > 0) {
+                delay(retryDelaysMs.getOrElse(attempt - 1) { 2000L })
+            }
+            try {
+                val url = requestRawAudioUrl(
+                    effectivePlatform = effectivePlatform,
+                    song = song,
+                    quality = quality,
+                    throttleKuwo = isKuwoLike
+                )
+                val check = verifyAudioUrl(url, quality)
+                if (check.isValid) {
+                    urlCache[cacheKey] = CachedUrl(url, System.currentTimeMillis() + URL_CACHE_TTL_MS)
+                    return url
+                }
+                if (check.isKuwoDecoy) {
+                    sawKuwoDecoy = true
+                }
+                lastError = IOException(check.reason)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+
+        // Phase 2 (preview only): Try alternate qualities on the same song, then NetEase (线路 B)
+        if (allowFallback) {
+            val altQualities = song.qualities.filterNot {
+                it.format.equals(quality.format, ignoreCase = true) && it.bitrate == quality.bitrate
+            }
+            for (alt in altQualities) {
+                repeat(2) { idx ->
+                    if (idx > 0) delay(700L)
+                    runCatching {
+                        val altUrl = requestRawAudioUrl(
+                            effectivePlatform = effectivePlatform,
+                            song = song,
+                            quality = alt,
+                            throttleKuwo = isKuwoLike
+                        )
+                        if (verifyAudioUrl(altUrl, alt).isValid) {
+                            return altUrl
+                        }
+                    }
+                }
+            }
+
+            // Cross-line fallback to NetEase (线路 B) when Kuwo is returning decoy audio
+            if (isKuwoLike) {
+                resolveViaNetEaseFallback(song)?.let { neteaseUrl ->
+                    return neteaseUrl
+                }
+            }
+        }
+
+        if (sawKuwoDecoy) {
+            throw IOException(
+                "无损 K 节点连续多次返回酷我默认提示音频（已自动重试 $maxAttempts 次并拦截）。请稍后重试，或切换其他音质 /「线路 B」"
+            )
+        }
+        throw lastError ?: IOException("获取播放/下载地址失败，请稍后重试")
+    }
+
+    private suspend fun requestRawAudioUrl(
+        effectivePlatform: String,
+        song: MusicSong,
+        quality: MusicQuality,
+        throttleKuwo: Boolean
+    ): String {
+        if (throttleKuwo) {
+            kuwoThrottleMutex.withLock {
+                val elapsed = System.currentTimeMillis() - lastKuwoRequestAtMs
+                if (elapsed in 0 until KUWO_MIN_INTERVAL_MS) {
+                    delay(KUWO_MIN_INTERVAL_MS - elapsed)
+                }
+                lastKuwoRequestAtMs = System.currentTimeMillis()
+            }
+        }
         val root = callAjax(
             act = "getUrl",
             rawParams = mapOf(
@@ -168,18 +315,149 @@ class MusicRepository(appContext: Context) {
                 "bitrate" to quality.bitrate,
                 "time" to song.time,
                 "sign" to song.sign
-            )
+            ),
+            noCache = true
         )
         val code = root["code"].asIntOrNull() ?: -1
         if (code != 0) {
             throw IOException(root["msg"].asStringOrEmpty().ifBlank { "获取播放/下载地址失败" })
         }
-        val url = (root["data"] as? JsonObject)?.get("url").asStringOrEmpty()
+        val url = (root["data"] as? JsonObject)?.get("url").asStringOrEmpty().trim()
         if (url.isBlank()) {
             throw IOException("接口未返回有效音频地址")
         }
-        urlCache[cacheKey] = CachedUrl(url, now + URL_CACHE_TTL_MS)
         return url
+    }
+
+    private data class UrlVerifyResult(
+        val isValid: Boolean,
+        val isKuwoDecoy: Boolean = false,
+        val reason: String = ""
+    )
+
+    private fun isKnownKuwoDecoyUrl(url: String, quality: MusicQuality): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        val pathOnly = lower.substringBefore('?')
+        val fileName = pathOnly.substringAfterLast('/')
+        if (fileName in KUWO_DECOY_FILENAMES) return true
+
+        val isKuwoHost = lower.contains(".kuwo.cn/")
+        if (isKuwoHost) {
+            // Requested lossless FLAC but got Kuwo MP3/AAC fallback
+            if (quality.format.equals("flac", ignoreCase = true) &&
+                (pathOnly.endsWith(".mp3") || pathOnly.endsWith(".aac"))
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun verifyAudioUrl(url: String, quality: MusicQuality): UrlVerifyResult {
+        if (isKnownKuwoDecoyUrl(url, quality)) {
+            return UrlVerifyResult(
+                isValid = false,
+                isKuwoDecoy = true,
+                reason = "检测到酷我默认提示音频链接"
+            )
+        }
+        val lower = url.lowercase(Locale.ROOT)
+        val isKuwoHost = lower.contains(".kuwo.cn/")
+        if (!isKuwoHost) {
+            return UrlVerifyResult(isValid = true)
+        }
+
+        // Fast HEAD check on Kuwo CDN to catch any new decoy file IDs (~75 KB placeholder audio)
+        val headInfo = probeHeadInfo(url) ?: return UrlVerifyResult(isValid = true)
+        if (headInfo.httpCode in 400..499) {
+            return UrlVerifyResult(
+                isValid = false,
+                isKuwoDecoy = false,
+                reason = "音频链接无效 (HTTP ${headInfo.httpCode})"
+            )
+        }
+
+        val contentLength = headInfo.contentLength
+        if (contentLength > 0L) {
+            if (contentLength in KUWO_DECOY_EXACT_SIZES || contentLength < MIN_VALID_KUWO_AUDIO_BYTES) {
+                return UrlVerifyResult(
+                    isValid = false,
+                    isKuwoDecoy = true,
+                    reason = "检测到酷我异常小文件音频 (${contentLength / 1024} KB)"
+                )
+            }
+            val declaredBytes = parseDeclaredSizeBytes(quality.size)
+            if (declaredBytes >= 800_000L && contentLength < (declaredBytes * 0.12).toLong()) {
+                return UrlVerifyResult(
+                    isValid = false,
+                    isKuwoDecoy = true,
+                    reason = "音频文件大小与标称音质严重不符"
+                )
+            }
+        }
+        return UrlVerifyResult(isValid = true)
+    }
+
+    private data class HeadProbeInfo(val httpCode: Int, val contentLength: Long)
+
+    private suspend fun probeHeadInfo(url: String): HeadProbeInfo? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .head()
+                .header("User-Agent", HttpClient.DEFAULT_USER_AGENT)
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                val len = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                HeadProbeInfo(resp.code, len)
+            }
+        }.getOrNull()
+    }
+
+    private fun parseDeclaredSizeBytes(raw: String): Long {
+        val m = Regex("""(\d+(?:\.\d+)?)\s*(kb|mb|gb)""", RegexOption.IGNORE_CASE).find(raw)
+            ?: return -1L
+        val value = m.groupValues[1].toDoubleOrNull() ?: return -1L
+        return when (m.groupValues[2].lowercase(Locale.ROOT)) {
+            "kb" -> (value * 1024.0).toLong()
+            "mb" -> (value * 1024.0 * 1024.0).toLong()
+            "gb" -> (value * 1024.0 * 1024.0 * 1024.0).toLong()
+            else -> -1L
+        }
+    }
+
+    private suspend fun resolveViaNetEaseFallback(song: MusicSong): String? {
+        val keyword = listOf(song.name, song.artist).filter { it.isNotBlank() }.joinToString(" ").trim()
+        if (keyword.isBlank()) return null
+        val searchRes = runCatching {
+            search(query = keyword, platform = MusicPlatform.MYHKW_WY, page = 1, size = 5)
+        }.getOrNull() ?: return null
+
+        val normalizedTarget = normalizeSongKey(song.name)
+        val matched = searchRes.list.firstOrNull { candidate ->
+            val candName = normalizeSongKey(candidate.name)
+            candName == normalizedTarget ||
+                candName.contains(normalizedTarget) ||
+                normalizedTarget.contains(candName)
+        } ?: searchRes.list.firstOrNull() ?: return null
+
+        val fallbackQuality = matched.bestPreviewQuality ?: MusicQuality("mp3", "320", "")
+        return runCatching {
+            val url = requestRawAudioUrl(
+                effectivePlatform = "myhkw",
+                song = matched,
+                quality = fallbackQuality,
+                throttleKuwo = false
+            )
+            if (verifyAudioUrl(url, fallbackQuality).isValid) url else null
+        }.getOrNull()
+    }
+
+    private fun normalizeSongKey(raw: String): String {
+        return raw.lowercase(Locale.ROOT)
+            .replace(Regex("""[（(\[【].*?[）)\]】]"""), "")
+            .replace(Regex("""[\s\-_·.,!！?？《》"'“”]"""), "")
+            .trim()
     }
 
     suspend fun getLyric(song: MusicSong, activePlatform: MusicPlatform): String {

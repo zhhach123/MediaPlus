@@ -439,7 +439,7 @@ class AudioPlayerManager(private val appContext: Context) {
                 val platform = MusicPlatform.entries.firstOrNull { it.id == track.platform }
                     ?: MusicPlatform.KUWO
                 val quality = song.bestPreviewQuality ?: return@runCatching null
-                repo.resolveAudioUrl(song, quality, platform)
+                repo.resolveAudioUrl(song, quality, platform, allowFallback = true)
             }.getOrNull()
         }
     }

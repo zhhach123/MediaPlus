@@ -472,10 +472,15 @@ class MusicViewModel : ViewModel() {
             return
         }
         val activePlatform = _uiState.value.selectedPlatform
-        _uiState.update { it.copy(resolvingMessage = "正在解析试听地址...") }
+        _uiState.update { it.copy(resolvingMessage = "正在解析并校验试听地址...") }
         viewModelScope.launch {
             runCatching {
-                repository.resolveAudioUrl(song, quality, activePlatform)
+                repository.resolveAudioUrl(
+                    song = song,
+                    quality = quality,
+                    activePlatform = activePlatform,
+                    allowFallback = true
+                )
             }.onSuccess { url ->
                 _uiState.update { it.copy(resolvingMessage = null) }
                 val playableList = _uiState.value.songs.filter { it.platform != "quark" }
