@@ -60,6 +60,7 @@ import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieCategory
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieEpisode
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieItem
+import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieSource
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieWatchRecord
 
@@ -303,6 +304,7 @@ private fun OnlineMoviePosterCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusableCard(shape = RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
         Box(

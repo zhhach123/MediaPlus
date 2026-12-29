@@ -5,17 +5,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +35,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zhhach.mediaplus.core.update.AppUpdateHost
 import com.zhhach.mediaplus.feature.anime.ui.AnimeScreen
@@ -41,7 +52,9 @@ import com.zhhach.mediaplus.feature.music.ui.MusicViewModel
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
 import com.zhhach.mediaplus.feature.player.VideoPlayerScreen
 import com.zhhach.mediaplus.feature.settings.ui.SettingsScreen
+import com.zhhach.mediaplus.ui.theme.LocalIsTv
 import com.zhhach.mediaplus.ui.theme.MediaPlusTheme
+import com.zhhach.mediaplus.ui.theme.tvFocusRing
 
 enum class MediaModule(
     val label: String,
@@ -77,6 +90,12 @@ private fun MediaPlusRoot() {
     val catalogViewModel: CatalogViewModel = viewModel()
     val updateManager = remember { MediaPlusApp.getInstance().pgyerUpdateManager }
     val analytics = remember { MediaPlusApp.getInstance().umamiAnalytics }
+    val isTv = LocalIsTv.current
+    val density = LocalDensity.current
+    val containerSize = LocalWindowInfo.current.containerSize
+    val containerWidthDp = with(density) { containerSize.width.toDp() }
+    val containerHeightDp = with(density) { containerSize.height.toDp() }
+    val useSideRail = isTv || (containerWidthDp >= 720.dp && containerWidthDp > containerHeightDp)
 
     LaunchedEffect(Unit) {
         analytics.trackAppLaunch()
@@ -142,44 +161,106 @@ private fun MediaPlusRoot() {
         return
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        bottomBar = {
-            Column {
-                MiniAudioPlayerBar()
-                NavigationBar {
+    if (useSideRail) {
+        Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                NavigationRail(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .focusGroup()
+                ) {
+                    Spacer(modifier = Modifier.weight(1f))
                     MediaModule.entries.forEach { module ->
-                        NavigationBarItem(
+                        NavigationRailItem(
                             selected = activeModule == module,
                             onClick = { activeModule = module },
                             icon = { Icon(module.icon, contentDescription = module.label) },
-                            label = { Text(module.label) }
+                            label = { Text(module.label) },
+                            modifier = Modifier
+                                .padding(vertical = 4.dp)
+                                .tvFocusRing(
+                                    shape = RoundedCornerShape(14.dp),
+                                    includeChildFocus = true
+                                )
                         )
                     }
+                    Spacer(modifier = Modifier.weight(1f))
+                    NavigationRailItem(
+                        selected = false,
+                        onClick = { showSettings = true },
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "设置") },
+                        label = { Text("设置") },
+                        modifier = Modifier
+                            .padding(bottom = 12.dp)
+                            .tvFocusRing(
+                                shape = RoundedCornerShape(14.dp),
+                                includeChildFocus = true
+                            )
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .focusGroup()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                    ) {
+                        ActiveModuleContent(
+                            activeModule = activeModule,
+                            animeViewModel = animeViewModel,
+                            movieViewModel = movieViewModel,
+                            musicViewModel = musicViewModel,
+                            onPlayVideo = { activeVideoRequest = it },
+                            onOpenSettings = { showSettings = true }
+                        )
+                    }
+                    MiniAudioPlayerBar()
                 }
             }
         }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            when (activeModule) {
-                MediaModule.ANIME -> AnimeScreen(
-                    viewModel = animeViewModel,
+    } else {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            bottomBar = {
+                Column {
+                    MiniAudioPlayerBar()
+                    NavigationBar(modifier = Modifier.focusGroup()) {
+                        MediaModule.entries.forEach { module ->
+                            NavigationBarItem(
+                                selected = activeModule == module,
+                                onClick = { activeModule = module },
+                                icon = { Icon(module.icon, contentDescription = module.label) },
+                                label = { Text(module.label) },
+                                modifier = Modifier.tvFocusRing(
+                                    shape = RoundedCornerShape(14.dp),
+                                    includeChildFocus = true
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .focusGroup()
+            ) {
+                ActiveModuleContent(
+                    activeModule = activeModule,
+                    animeViewModel = animeViewModel,
+                    movieViewModel = movieViewModel,
+                    musicViewModel = musicViewModel,
                     onPlayVideo = { activeVideoRequest = it },
-                    onOpenSettings = { showSettings = true }
-                )
-
-                MediaModule.MOVIE -> MovieScreen(
-                    viewModel = movieViewModel,
-                    onPlayVideo = { activeVideoRequest = it },
-                    onOpenSettings = { showSettings = true }
-                )
-
-                MediaModule.MUSIC -> MusicScreen(
-                    viewModel = musicViewModel,
                     onOpenSettings = { showSettings = true }
                 )
             }
@@ -187,4 +268,33 @@ private fun MediaPlusRoot() {
     }
 
     AppUpdateHost()
+}
+
+@Composable
+private fun ActiveModuleContent(
+    activeModule: MediaModule,
+    animeViewModel: AnimeViewModel,
+    movieViewModel: MovieViewModel,
+    musicViewModel: MusicViewModel,
+    onPlayVideo: (VideoPlayRequest) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    when (activeModule) {
+        MediaModule.ANIME -> AnimeScreen(
+            viewModel = animeViewModel,
+            onPlayVideo = onPlayVideo,
+            onOpenSettings = onOpenSettings
+        )
+
+        MediaModule.MOVIE -> MovieScreen(
+            viewModel = movieViewModel,
+            onPlayVideo = onPlayVideo,
+            onOpenSettings = onOpenSettings
+        )
+
+        MediaModule.MUSIC -> MusicScreen(
+            viewModel = musicViewModel,
+            onOpenSettings = onOpenSettings
+        )
+    }
 }

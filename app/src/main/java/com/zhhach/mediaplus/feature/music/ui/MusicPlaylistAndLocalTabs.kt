@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,7 +28,9 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -40,6 +43,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +69,7 @@ import com.zhhach.mediaplus.core.player.AudioPlayMode
 import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.music.model.MusicPlaylist
 import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
+import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 
 @Composable
 internal fun MusicPlaylistsTab(
@@ -80,6 +85,10 @@ internal fun MusicPlaylistsTab(
     onPlayPlaylist: (MusicPlaylist, Int) -> Unit,
     onRemoveTrack: (String, String) -> Unit,
     onImportLocalToPlaylist: (String) -> Unit,
+    onOpenPlaylistImport: (String?) -> Unit,
+    isBatchDownloading: Boolean,
+    onDownloadPlaylist: (playlistId: String, preferLossless: Boolean) -> Unit,
+    onDownloadTrack: (PlaylistTrack) -> Unit,
     onGoToLocalTab: () -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -95,29 +104,42 @@ internal fun MusicPlaylistsTab(
             playlist = activePlaylist,
             playMode = playMode,
             playingTrackId = playingTrackId,
+            isBatchDownloading = isBatchDownloading,
             onBack = { onOpenPlaylist(null) },
             onCyclePlayMode = onCyclePlayMode,
             onPlayAll = { onPlayPlaylist(activePlaylist, 0) },
             onPlayIndex = { idx -> onPlayPlaylist(activePlaylist, idx) },
             onRemoveTrack = { trackId -> onRemoveTrack(activePlaylist.id, trackId) },
+            onDownloadAll = { preferLossless -> onDownloadPlaylist(activePlaylist.id, preferLossless) },
+            onDownloadTrack = onDownloadTrack,
             onImportLocal = { onImportLocalToPlaylist(activePlaylist.id) },
+            onImportTextOrLink = { onOpenPlaylistImport(activePlaylist.id) },
             onGoToLocalTab = onGoToLocalTab,
             onRename = { renameTarget = activePlaylist }
         )
     } else {
         Column(modifier = Modifier.fillMaxSize()) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
                 Button(
                     onClick = { showCreateDialog = true },
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("新建播放列表")
+                    Text("新建歌单", maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = { onOpenPlaylistImport(null) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("导入歌单", maxLines = 1, softWrap = false)
                 }
                 AssistChip(
                     onClick = onCyclePlayMode,
@@ -125,10 +147,10 @@ internal fun MusicPlaylistsTab(
                         Icon(
                             imageVector = playMode.icon(),
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     },
-                    label = { Text(playMode.label) }
+                    label = { Text(playMode.label, maxLines = 1) }
                 )
             }
 
@@ -162,6 +184,7 @@ internal fun MusicPlaylistsTab(
                             tonalElevation = 2.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .tvFocusableCard(shape = RoundedCornerShape(14.dp), focusedScale = 1.015f)
                                 .clickable { onOpenPlaylist(playlist.id) }
                         ) {
                             Row(
@@ -294,15 +317,24 @@ private fun PlaylistDetailView(
     playlist: MusicPlaylist,
     playMode: AudioPlayMode,
     playingTrackId: String?,
+    isBatchDownloading: Boolean,
     onBack: () -> Unit,
     onCyclePlayMode: () -> Unit,
     onPlayAll: () -> Unit,
     onPlayIndex: (Int) -> Unit,
     onRemoveTrack: (String) -> Unit,
+    onDownloadAll: (preferLossless: Boolean) -> Unit,
+    onDownloadTrack: (PlaylistTrack) -> Unit,
     onImportLocal: () -> Unit,
+    onImportTextOrLink: () -> Unit,
     onGoToLocalTab: () -> Unit,
     onRename: () -> Unit
 ) {
+    val onlineTrackCount = remember(playlist.tracks) {
+        playlist.tracks.count { !it.isLocal && it.platform != "local" && it.platform != "quark" }
+    }
+    var showBatchDownloadDialog by remember { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -330,29 +362,52 @@ private fun PlaylistDetailView(
             }
         }
 
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically
         ) {
             Button(
                 onClick = onPlayAll,
                 enabled = playlist.tracks.isNotEmpty(),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("播放全部")
+                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("播放全部", maxLines = 1, softWrap = false)
+            }
+            if (onlineTrackCount > 0) {
+                FilledTonalButton(
+                    onClick = { showBatchDownloadDialog = true },
+                    enabled = !isBatchDownloading,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = if (isBatchDownloading) "下载中..." else "一键下载($onlineTrackCount)",
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onImportTextOrLink,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("链接/文字导入", maxLines = 1, softWrap = false)
             }
             OutlinedButton(
                 onClick = onImportLocal,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("导入本地")
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("本地音频", maxLines = 1, softWrap = false)
             }
-            Spacer(modifier = Modifier.weight(1f))
             AssistChip(
                 onClick = onCyclePlayMode,
                 leadingIcon = {
@@ -387,16 +442,22 @@ private fun PlaylistDetailView(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "可直接导入手机里的本地音频文件，或到「本地 / 搜索 / 已下载」中点击 + 添加歌曲",
+                        text = "支持粘贴歌单链接/歌曲文字一键导入，或导入手机本地音频",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onImportLocal) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(onClick = onImportTextOrLink) {
+                            Text("链接/文字导入")
+                        }
+                        OutlinedButton(onClick = onImportLocal) {
                             Text("导入本地音频")
                         }
                         OutlinedButton(onClick = onGoToLocalTab) {
-                            Text("去本地音乐挑歌")
+                            Text("本地音乐挑歌")
                         }
                     }
                 }
@@ -413,19 +474,68 @@ private fun PlaylistDetailView(
                         isPlaying = isPlaying,
                         onPlay = { onPlayIndex(index) },
                         trailingAction = {
-                            IconButton(onClick = { onRemoveTrack(track.id) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Delete,
-                                    contentDescription = "从列表移除",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (!track.isLocal && track.platform != "local" && track.platform != "quark") {
+                                    IconButton(onClick = { onDownloadTrack(track) }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Download,
+                                            contentDescription = "下载歌曲",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { onRemoveTrack(track.id) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = "从列表移除",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     )
                 }
             }
         }
+    }
+
+    if (showBatchDownloadDialog) {
+        AlertDialog(
+            onDismissRequest = { showBatchDownloadDialog = false },
+            title = { Text("一键下载歌单") },
+            text = {
+                Text(
+                    "将为「${playlist.name}」中的 $onlineTrackCount 首在线歌曲批量解析并下载到本地（已下载歌曲将自动跳过）。请选择优先音质："
+                )
+            },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = {
+                            showBatchDownloadDialog = false
+                            onDownloadAll(false)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("高品质 MP3 (320K，推荐)")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showBatchDownloadDialog = false
+                            onDownloadAll(true)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("优先无损 FLAC（无则自动降级 320K）")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDownloadDialog = false }) { Text("取消") }
+            }
+        )
     }
 }
 
@@ -635,6 +745,7 @@ private fun PlaylistTrackRow(
         tonalElevation = if (isPlaying) 4.dp else 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusableCard(shape = RoundedCornerShape(14.dp), focusedScale = 1.015f)
             .clickable(onClick = onPlay)
     ) {
         Row(

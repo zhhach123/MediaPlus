@@ -105,7 +105,9 @@ import com.zhhach.mediaplus.feature.catalog.model.CatalogCoverUrlHelper
 import com.zhhach.mediaplus.feature.catalog.model.CatalogDetail
 import com.zhhach.mediaplus.feature.catalog.model.CatalogFacet
 import com.zhhach.mediaplus.feature.catalog.model.CatalogItem
+import com.zhhach.mediaplus.feature.catalog.model.CatalogMatchMode
 import com.zhhach.mediaplus.feature.catalog.model.CatalogSortOrder
+import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -148,6 +150,19 @@ fun CatalogScreen(
     LaunchedEffect(shouldLoadMore, state.currentPage, state.totalPages, state.isLoading) {
         if (shouldLoadMore && !state.isLoading && !state.isLoadingMore && state.currentPage < state.totalPages) {
             viewModel.loadNextPage()
+        }
+    }
+
+    LaunchedEffect(
+        state.selectedCategories,
+        state.selectedActors,
+        state.matchMode,
+        state.sortOrder,
+        state.onlyWithLinks,
+        state.onlyFavorites
+    ) {
+        if (gridState.firstVisibleItemIndex > 0) {
+            gridState.scrollToItem(0)
         }
     }
 
@@ -488,8 +503,12 @@ fun CatalogScreen(
                 allCategories = state.allCategories,
                 selectedActors = state.selectedActors,
                 selectedCategories = state.selectedCategories,
+                matchMode = state.matchMode,
+                totalCount = state.totalCount,
+                isLoading = state.isLoading,
                 onToggleActor = viewModel::toggleActor,
                 onToggleCategory = viewModel::toggleCategory,
+                onSetMatchMode = viewModel::setMatchMode,
                 onClearAll = viewModel::clearAllFilters,
                 onDone = { showFilterSheet = false }
             )
@@ -545,6 +564,7 @@ private fun CatalogItemCard(
         tonalElevation = 2.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusableCard(shape = RoundedCornerShape(14.dp), focusedScale = 1.02f)
             .clickable(onClick = onClick)
     ) {
         Column {
@@ -750,8 +770,12 @@ private fun CatalogFilterSheetContent(
     allCategories: List<CatalogFacet>,
     selectedActors: List<String>,
     selectedCategories: List<String>,
+    matchMode: CatalogMatchMode,
+    totalCount: Int,
+    isLoading: Boolean,
     onToggleActor: (String) -> Unit,
     onToggleCategory: (String) -> Unit,
+    onSetMatchMode: (CatalogMatchMode) -> Unit,
     onClearAll: () -> Unit,
     onDone: () -> Unit
 ) {
@@ -782,7 +806,7 @@ private fun CatalogFilterSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 560.dp)
+            .heightIn(max = 600.dp)
             .padding(horizontal = 16.dp)
             .padding(bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -801,9 +825,56 @@ private fun CatalogFilterSheetContent(
                 TextButton(onClick = onClearAll) { Text("清除全部") }
                 Button(
                     onClick = onDone,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
                 ) {
-                    Text("完成")
+                    Text(if (isLoading) "查询中..." else "查看 ($totalCount)")
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "多选逻辑：",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            CatalogMatchMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = matchMode == mode,
+                    onClick = { onSetMatchMode(mode) },
+                    label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) }
+                )
+            }
+        }
+
+        if (selectedActors.isNotEmpty() || selectedCategories.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(selectedActors, key = { "sel_actor_$it" }) { actor ->
+                    FilterChip(
+                        selected = true,
+                        onClick = { onToggleActor(actor) },
+                        label = { Text("演员: $actor", style = MaterialTheme.typography.labelSmall) },
+                        trailingIcon = {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                        }
+                    )
+                }
+                items(selectedCategories, key = { "sel_cat_$it" }) { cat ->
+                    FilterChip(
+                        selected = true,
+                        onClick = { onToggleCategory(cat) },
+                        label = { Text("分类: $cat", style = MaterialTheme.typography.labelSmall) },
+                        trailingIcon = {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                        }
+                    )
                 }
             }
         }

@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -97,8 +98,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -133,6 +141,8 @@ import com.zhhach.mediaplus.core.player.AdFilteringHlsPlaylistParserFactory
 import com.zhhach.mediaplus.core.player.M3u8AdFilterPrefs
 import com.zhhach.mediaplus.core.player.M3u8AdFilterResult
 import com.zhhach.mediaplus.core.util.FormatUtil
+import com.zhhach.mediaplus.ui.theme.LocalIsTv
+import com.zhhach.mediaplus.ui.theme.tvFocusRing
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -201,7 +211,11 @@ fun VideoPlayerScreen(
         context.getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    var isFullscreen by remember { mutableStateOf(false) }
+    val isTv = LocalIsTv.current
+    val rootFocusRequester = remember { FocusRequester() }
+    val playPauseFocusRequester = remember { FocusRequester() }
+
+    var isFullscreen by remember { mutableStateOf(isTv) }
     var isLocked by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
     var controlsTick by remember { mutableIntStateOf(0) }
@@ -295,6 +309,27 @@ fun VideoPlayerScreen(
         }
     }
 
+    // Capture original bar appearance BEFORE fullscreen effect modifies it, then restore on exit
+    DisposableEffect(Unit) {
+        val window = activity?.window
+        val origController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val origLightStatus = origController?.isAppearanceLightStatusBars
+        val origLightNav = origController?.isAppearanceLightNavigationBars
+        onDispose {
+            if (activity != null) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                val win = activity.window
+                val attrs = win.attributes
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                win.attributes = attrs
+                val controller = WindowCompat.getInsetsController(win, win.decorView)
+                if (origLightStatus != null) controller.isAppearanceLightStatusBars = origLightStatus
+                if (origLightNav != null) controller.isAppearanceLightNavigationBars = origLightNav
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
     // Manage orientation, display cutout mode & immersive system bars
     DisposableEffect(isFullscreen) {
         val window = activity?.window
@@ -304,7 +339,9 @@ fun VideoPlayerScreen(
             controller.isAppearanceLightStatusBars = false
             controller.isAppearanceLightNavigationBars = false
             if (isFullscreen) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                if (!isTv) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
                 WindowCompat.setDecorFitsSystemWindows(window, false)
                 val attrs = window.attributes
                 attrs.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -318,8 +355,10 @@ fun VideoPlayerScreen(
                 controller.hide(WindowInsetsCompat.Type.systemBars())
             } else {
                 isLocked = false
-                // Actively return to portrait so exiting fullscreen never stalls in landscape
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                if (!isTv) {
+                    // Actively return to portrait on phones so exiting fullscreen never stalls in landscape
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
@@ -339,27 +378,6 @@ fun VideoPlayerScreen(
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-        }
-    }
-
-    // Restore brightness, orientation, bar appearance & system bars when leaving player completely
-    DisposableEffect(Unit) {
-        val window = activity?.window
-        val origController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        val origLightStatus = origController?.isAppearanceLightStatusBars
-        val origLightNav = origController?.isAppearanceLightNavigationBars
-        onDispose {
-            if (activity != null) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                val win = activity.window
-                val attrs = win.attributes
-                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                win.attributes = attrs
-                val controller = WindowCompat.getInsetsController(win, win.decorView)
-                if (origLightStatus != null) controller.isAppearanceLightStatusBars = origLightStatus
-                if (origLightNav != null) controller.isAppearanceLightNavigationBars = origLightNav
-                controller.show(WindowInsetsCompat.Type.systemBars())
-            }
         }
     }
 
@@ -451,10 +469,126 @@ fun VideoPlayerScreen(
     val topBottomEdgeGuardPx = with(density) { (if (isFullscreen) 30.dp else 16.dp).toPx() }
     val dragSlopPx = with(density) { 10.dp.toPx() }
 
+    LaunchedEffect(showControls, isTv) {
+        if (!showControls) {
+            runCatching { rootFocusRequester.requestFocus() }
+        } else if (isTv && !isLocked && !castState.isCasting && !castState.isConnecting) {
+            delay(80)
+            runCatching { playPauseFocusRequester.requestFocus() }
+        }
+    }
+
+    fun seekByRemote(deltaMs: Long) {
+        val total = exoPlayer.duration.takeIf { it > 0L } ?: durationMs
+        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, total.coerceAtLeast(0L))
+        exoPlayer.seekTo(target)
+        currentPosMs = target
+        activeHud = PlayerHudState.Seek(
+            targetMs = target,
+            durationMs = total,
+            deltaSeconds = deltaMs / 1000L
+        )
+        flashNonce++
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(rootFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (showCastDialog || showSpeedMenu || castState.isCasting) return@onPreviewKeyEvent false
+                when (keyEvent.key) {
+                    Key.MediaPlayPause, Key.Spacebar -> {
+                        if (exoPlayer.isPlaying) {
+                            exoPlayer.pause()
+                            showFlashMessage("已暂停", isPauseIcon = true)
+                        } else {
+                            exoPlayer.play()
+                            showFlashMessage("继续播放", isPauseIcon = false)
+                        }
+                        controlsTick++
+                        true
+                    }
+
+                    Key.MediaPlay -> {
+                        exoPlayer.play()
+                        showFlashMessage("继续播放", isPauseIcon = false)
+                        controlsTick++
+                        true
+                    }
+
+                    Key.MediaPause -> {
+                        exoPlayer.pause()
+                        showFlashMessage("已暂停", isPauseIcon = true)
+                        controlsTick++
+                        true
+                    }
+
+                    Key.MediaRewind -> {
+                        seekByRemote(-10_000L)
+                        true
+                    }
+
+                    Key.MediaFastForward -> {
+                        seekByRemote(10_000L)
+                        true
+                    }
+
+                    Key.DirectionLeft -> {
+                        if (!showControls || isLocked) {
+                            seekByRemote(-10_000L)
+                            true
+                        } else {
+                            controlsTick++
+                            false
+                        }
+                    }
+
+                    Key.DirectionRight -> {
+                        if (!showControls || isLocked) {
+                            seekByRemote(10_000L)
+                            true
+                        } else {
+                            controlsTick++
+                            false
+                        }
+                    }
+
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                        if (!showControls) {
+                            if (exoPlayer.isPlaying) {
+                                exoPlayer.pause()
+                                showFlashMessage("已暂停", isPauseIcon = true)
+                            } else {
+                                exoPlayer.play()
+                                showFlashMessage("继续播放", isPauseIcon = false)
+                            }
+                            showControls = true
+                            controlsTick++
+                            true
+                        } else {
+                            controlsTick++
+                            false
+                        }
+                    }
+
+                    Key.DirectionUp, Key.DirectionDown, Key.Menu -> {
+                        if (!showControls) {
+                            showControls = true
+                            controlsTick++
+                            true
+                        } else {
+                            controlsTick++
+                            false
+                        }
+                    }
+
+                    else -> false
+                }
+            }
     ) {
         // Bound non-fullscreen height strictly to viewport height so landscape/split-screen/rotation frames
         // never overflow above y = 0 or clip the top/bottom control bars.
@@ -676,9 +810,16 @@ fun VideoPlayerScreen(
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = {
-                        if (isFullscreen) isFullscreen = false else onBack()
-                    }) {
+                    IconButton(
+                        onClick = {
+                            if (isFullscreen && !isTv) isFullscreen = false else onBack()
+                        },
+                        modifier = Modifier.tvFocusRing(
+                            shape = CircleShape,
+                            focusBorderColor = Color.White,
+                            includeChildFocus = true
+                        )
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "返回",
@@ -699,6 +840,7 @@ fun VideoPlayerScreen(
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .padding(horizontal = 2.dp)
+                            .tvFocusRing(shape = RoundedCornerShape(8.dp), focusBorderColor = Color.White)
                             .clickable { cycleResizeMode() }
                     ) {
                         Row(
@@ -719,11 +861,18 @@ fun VideoPlayerScreen(
                             )
                         }
                     }
-                    IconButton(onClick = {
-                        controlsTick++
-                        showCastDialog = true
-                        dlnaCastManager.startDiscovery()
-                    }) {
+                    IconButton(
+                        onClick = {
+                            controlsTick++
+                            showCastDialog = true
+                            dlnaCastManager.startDiscovery()
+                        },
+                        modifier = Modifier.tvFocusRing(
+                            shape = CircleShape,
+                            focusBorderColor = Color.White,
+                            includeChildFocus = true
+                        )
+                    ) {
                         Icon(
                             imageVector = if (castState.isCasting) {
                                 Icons.Rounded.CastConnected
@@ -735,10 +884,17 @@ fun VideoPlayerScreen(
                         )
                     }
                     Box {
-                        IconButton(onClick = {
-                            controlsTick++
-                            showSpeedMenu = true
-                        }) {
+                        IconButton(
+                            onClick = {
+                                controlsTick++
+                                showSpeedMenu = true
+                            },
+                            modifier = Modifier.tvFocusRing(
+                                shape = CircleShape,
+                                focusBorderColor = Color.White,
+                                includeChildFocus = true
+                            )
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.Speed,
                                 contentDescription = "倍速",
@@ -839,10 +995,19 @@ fun VideoPlayerScreen(
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = {
-                        controlsTick++
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                    }) {
+                    IconButton(
+                        onClick = {
+                            controlsTick++
+                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        },
+                        modifier = Modifier
+                            .focusRequester(playPauseFocusRequester)
+                            .tvFocusRing(
+                                shape = CircleShape,
+                                focusBorderColor = Color.White,
+                                includeChildFocus = true
+                            )
+                    ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (isPlaying) "暂停" else "播放",
@@ -894,10 +1059,17 @@ fun VideoPlayerScreen(
                         style = MaterialTheme.typography.labelSmall
                     )
 
-                    IconButton(onClick = {
-                        controlsTick++
-                        isFullscreen = !isFullscreen
-                    }) {
+                    IconButton(
+                        onClick = {
+                            controlsTick++
+                            isFullscreen = !isFullscreen
+                        },
+                        modifier = Modifier.tvFocusRing(
+                            shape = CircleShape,
+                            focusBorderColor = Color.White,
+                            includeChildFocus = true
+                        )
+                    ) {
                         Icon(
                             imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                             contentDescription = if (isFullscreen) "退出全屏" else "全屏",

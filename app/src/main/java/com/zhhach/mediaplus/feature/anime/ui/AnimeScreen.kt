@@ -87,6 +87,7 @@ import com.zhhach.mediaplus.feature.anime.model.AnimeHistoryItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeSourceId
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -879,7 +880,11 @@ private fun AnimePosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier = modifier.clickable(onClick = onClick)) {
+    Column(
+        modifier = modifier
+            .tvFocusableCard(shape = RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()

@@ -8,6 +8,7 @@ import com.zhhach.mediaplus.feature.catalog.model.CatalogDetail
 import com.zhhach.mediaplus.feature.catalog.model.CatalogFacet
 import com.zhhach.mediaplus.feature.catalog.model.CatalogItem
 import com.zhhach.mediaplus.feature.catalog.model.CatalogListRef
+import com.zhhach.mediaplus.feature.catalog.model.CatalogMatchMode
 import com.zhhach.mediaplus.feature.catalog.model.CatalogPageResult
 import com.zhhach.mediaplus.feature.catalog.model.CatalogSortOrder
 import com.zhhach.mediaplus.feature.catalog.model.CatalogStats
@@ -147,6 +148,7 @@ class CatalogRepository(private val appContext: Context) {
         query: String,
         categories: List<String>,
         actors: List<String>,
+        matchMode: CatalogMatchMode = CatalogMatchMode.ALL,
         sortOrder: CatalogSortOrder,
         onlyWithLinks: Boolean,
         onlyFavorites: Boolean,
@@ -170,37 +172,59 @@ class CatalogRepository(private val appContext: Context) {
         val cleanCategories = categories.filter { it.isNotBlank() }.distinct()
         if (cleanCategories.isNotEmpty()) {
             val ph = cleanCategories.joinToString(",") { "?" }
-            whereParts.add(
-                """
-                v.id IN (
-                    SELECT vc.video_id FROM video_categories vc
-                    JOIN categories c ON c.id = vc.category_id
-                    WHERE c.name IN ($ph)
-                    GROUP BY vc.video_id
-                    HAVING COUNT(DISTINCT c.id) = ?
+            if (matchMode == CatalogMatchMode.ALL && cleanCategories.size > 1) {
+                whereParts.add(
+                    """
+                    v.id IN (
+                        SELECT vc.video_id FROM video_categories vc
+                        JOIN categories c ON c.id = vc.category_id
+                        WHERE c.name IN ($ph)
+                        GROUP BY vc.video_id
+                        HAVING COUNT(DISTINCT c.name) = ${cleanCategories.size}
+                    )
+                    """.trimIndent()
                 )
-                """.trimIndent()
-            )
+            } else {
+                whereParts.add(
+                    """
+                    v.id IN (
+                        SELECT vc.video_id FROM video_categories vc
+                        JOIN categories c ON c.id = vc.category_id
+                        WHERE c.name IN ($ph)
+                    )
+                    """.trimIndent()
+                )
+            }
             args.addAll(cleanCategories)
-            args.add(cleanCategories.size.toString())
         }
 
         val cleanActors = actors.filter { it.isNotBlank() }.distinct()
         if (cleanActors.isNotEmpty()) {
             val ph = cleanActors.joinToString(",") { "?" }
-            whereParts.add(
-                """
-                v.id IN (
-                    SELECT va.video_id FROM video_actors va
-                    JOIN actors a ON a.id = va.actor_id
-                    WHERE a.name IN ($ph)
-                    GROUP BY va.video_id
-                    HAVING COUNT(DISTINCT a.id) = ?
+            if (matchMode == CatalogMatchMode.ALL && cleanActors.size > 1) {
+                whereParts.add(
+                    """
+                    v.id IN (
+                        SELECT va.video_id FROM video_actors va
+                        JOIN actors a ON a.id = va.actor_id
+                        WHERE a.name IN ($ph)
+                        GROUP BY va.video_id
+                        HAVING COUNT(DISTINCT a.name) = ${cleanActors.size}
+                    )
+                    """.trimIndent()
                 )
-                """.trimIndent()
-            )
+            } else {
+                whereParts.add(
+                    """
+                    v.id IN (
+                        SELECT va.video_id FROM video_actors va
+                        JOIN actors a ON a.id = va.actor_id
+                        WHERE a.name IN ($ph)
+                    )
+                    """.trimIndent()
+                )
+            }
             args.addAll(cleanActors)
-            args.add(cleanActors.size.toString())
         }
 
         val trimmedQuery = query.trim()
@@ -222,12 +246,12 @@ class CatalogRepository(private val appContext: Context) {
             if (c.moveToFirst()) c.getInt(0) else 0
         }
 
-        val totalPages = maxOf(1, (total + pageSize - 1) / pageSize)
+        val safePageSize = pageSize.coerceAtLeast(1)
+        val totalPages = maxOf(1, (total + safePageSize - 1) / safePageSize)
         val safePage = page.coerceIn(1, totalPages)
-        val offset = (safePage - 1) * pageSize
+        val offset = (safePage - 1) * safePageSize
 
-        val queryArgs = (args + listOf(pageSize.toString(), offset.toString())).toTypedArray()
-        val items = ArrayList<CatalogItem>(pageSize)
+        val items = ArrayList<CatalogItem>(safePageSize)
         db.rawQuery(
             """
             SELECT v.id, v.javdb_id, v.code, v.title, v.cover_url, v.release_date,
@@ -235,9 +259,9 @@ class CatalogRepository(private val appContext: Context) {
             FROM videos v
             $whereClause
             ORDER BY ${sortOrder.orderBySql}
-            LIMIT ? OFFSET ?
+            LIMIT $safePageSize OFFSET $offset
             """.trimIndent(),
-            queryArgs
+            argsArray
         ).use { c ->
             while (c.moveToNext()) {
                 val rawLinks = c.getString(10).orEmpty()

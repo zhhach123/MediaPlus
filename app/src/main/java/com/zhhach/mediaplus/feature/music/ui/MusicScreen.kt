@@ -93,6 +93,8 @@ import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.music.model.MusicPlatform
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
+import com.zhhach.mediaplus.ui.theme.tvFocusRing
+import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -214,7 +216,11 @@ fun MusicScreen(
                 Tab(
                     selected = state.activeTab == tab,
                     onClick = { viewModel.selectTab(tab) },
-                    text = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    text = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    modifier = Modifier.tvFocusRing(
+                        shape = RoundedCornerShape(10.dp),
+                        includeChildFocus = true
+                    )
                 )
             }
         }
@@ -228,6 +234,68 @@ fun MusicScreen(
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(top = 4.dp)
             )
+        }
+
+        state.batchDownload?.let { batch ->
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "批量下载「${batch.playlistName}」 (${batch.processed}/${batch.total})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(
+                                onClick = { viewModel.selectTab(MusicSubTab.DOWNLOADS) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("查看已下载", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = viewModel::cancelBatchDownload,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text(
+                                    "停止",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = {
+                            if (batch.total > 0) (batch.processed.toFloat() / batch.total.toFloat()).coerceIn(0f, 1f) else 0f
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "当前：${batch.currentSongName} · 已加入 ${batch.enqueued} · 跳过 ${batch.skipped}" +
+                            if (batch.failed > 0) " · 失败 ${batch.failed}" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -255,6 +323,10 @@ fun MusicScreen(
                             pendingImportTargetPlaylistId = playlistId
                             audioPickerLauncher.launch(arrayOf("audio/*"))
                         },
+                        onOpenPlaylistImport = viewModel::openPlaylistImport,
+                        isBatchDownloading = state.batchDownload != null,
+                        onDownloadPlaylist = viewModel::downloadPlaylist,
+                        onDownloadTrack = { track -> viewModel.downloadSinglePlaylistTrack(track) },
                         onGoToLocalTab = { viewModel.selectTab(MusicSubTab.LOCAL) }
                     )
                 }
@@ -503,6 +575,24 @@ fun MusicScreen(
                 }
             }
         }
+    }
+
+    // Playlist Text / Link Import Dialog
+    if (state.playlistImport.visible) {
+        PlaylistImportDialog(
+            state = state.playlistImport,
+            playlists = state.playlists,
+            inspectInput = viewModel::inspectPlaylistImportInput,
+            onInputChange = viewModel::updatePlaylistImportInput,
+            onTargetPlaylistChange = viewModel::updatePlaylistImportTarget,
+            onCustomNameChange = viewModel::updatePlaylistImportName,
+            onPlatformChange = viewModel::updatePlaylistImportPlatform,
+            onStartImport = viewModel::startPlaylistImport,
+            onCancelImport = viewModel::cancelPlaylistImport,
+            onOpenPlaylist = viewModel::openImportedPlaylist,
+            onDownloadAll = viewModel::downloadImportedPlaylist,
+            onDismiss = viewModel::dismissPlaylistImport
+        )
     }
 
     // Add to Playlist picker dialog
@@ -946,6 +1036,7 @@ private fun MusicSongRow(
         tonalElevation = if (isPlayingCurrent) 4.dp else 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusableCard(shape = RoundedCornerShape(14.dp), focusedScale = 1.015f)
             .clickable(onClick = onPlay)
     ) {
         Row(

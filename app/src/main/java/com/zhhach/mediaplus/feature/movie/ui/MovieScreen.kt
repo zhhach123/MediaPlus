@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -90,6 +91,7 @@ import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
 import com.zhhach.mediaplus.feature.movie.model.TorrentTaskState
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.ui.theme.tvFocusRing
 
 @Composable
 fun MovieScreen(
@@ -260,6 +262,10 @@ fun MovieScreen(
                 Tab(
                     selected = state.activeTab == tab,
                     onClick = { viewModel.selectTab(tab) },
+                    modifier = Modifier.tvFocusRing(
+                        shape = RoundedCornerShape(10.dp),
+                        includeChildFocus = true
+                    ),
                     text = {
                         Text(
                             text = title,
@@ -913,64 +919,102 @@ private fun TorrentTasksTab(
                         )
                     }
 
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
-                            onClick = { onPlay(task) },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (task.state == TorrentTaskState.COMPLETED) "本地播放" else "边下边播")
-                        }
-                        if (task.state == TorrentTaskState.COMPLETED && task.videoFilePath.isNotBlank()) {
-                            FilledTonalButton(
-                                onClick = { onExport(task) },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            Button(
+                                onClick = { onPlay(task) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
-                                Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("导出")
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = if (task.state == TorrentTaskState.COMPLETED) "本地播放" else "边下边播",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
-                        } else {
-                            OutlinedButton(
-                                onClick = { onTogglePause(task.infoHash) },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            if (task.state == TorrentTaskState.COMPLETED && task.videoFilePath.isNotBlank()) {
+                                FilledTonalButton(
+                                    onClick = { onExport(task) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text(
+                                        text = "导出",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onTogglePause(task.infoHash) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (task.state == TorrentTaskState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text(
+                                        text = if (task.state == TorrentTaskState.PAUSED) "继续" else "暂停",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(0.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (task.state != TorrentTaskState.COMPLETED) {
+                                IconButton(
+                                    onClick = { onBoost(task.infoHash) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bolt,
+                                        contentDescription = "更新 Tracker 并加速重连",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onOpenExternal(task) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        contentDescription = "用外部下载器打开",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { onRemove(task) },
+                                modifier = Modifier.size(34.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (task.state == TorrentTaskState.PAUSED) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(if (task.state == TorrentTaskState.PAUSED) "继续" else "暂停")
-                            }
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
-                        if (task.state != TorrentTaskState.COMPLETED) {
-                            IconButton(onClick = { onBoost(task.infoHash) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Bolt,
-                                    contentDescription = "更新 Tracker 并加速重连",
-                                    tint = MaterialTheme.colorScheme.primary
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "删除任务",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
-                            IconButton(onClick = { onOpenExternal(task) }) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                    contentDescription = "用外部下载器打开",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        IconButton(onClick = { onRemove(task) }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Delete,
-                                contentDescription = "删除任务",
-                                tint = MaterialTheme.colorScheme.error
-                            )
                         }
                     }
                 }

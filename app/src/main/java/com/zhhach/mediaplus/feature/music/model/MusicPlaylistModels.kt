@@ -15,6 +15,7 @@ data class PlaylistTrack(
     val durationMs: Long = 0L,
     val platform: String = "local",
     val songId: String = "",
+    val time: String = "",
     val sign: String = "",
     val fileName: String = "",
     val qualityBadge: String = "",
@@ -40,7 +41,7 @@ data class PlaylistTrack(
             platform = platform,
             hasSq = qualityBadge.equals("FLAC", ignoreCase = true) || fileName.endsWith(".flac", ignoreCase = true),
             hasHq = qualityBadge.contains("320"),
-            time = "",
+            time = time,
             sign = sign,
             qualities = qualities
         )
@@ -58,6 +59,7 @@ data class PlaylistTrack(
                 isLocal = song.platform == "local",
                 platform = song.platform,
                 songId = song.requestSongId,
+                time = song.time,
                 sign = song.sign,
                 qualityBadge = song.bestPreviewQuality?.badge.orEmpty()
             )

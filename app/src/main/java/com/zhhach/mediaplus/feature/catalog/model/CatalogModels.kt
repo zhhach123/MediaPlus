@@ -15,6 +15,11 @@ enum class CatalogActorGenderTab(val label: String, val dbValue: String?) {
     UNKNOWN("未知", null)
 }
 
+enum class CatalogMatchMode(val label: String) {
+    ALL("同时满足"),
+    ANY("满足任一")
+}
+
 data class CatalogStats(
     val videoCount: Int = 0,
     val categoryCount: Int = 0,

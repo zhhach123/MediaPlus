@@ -6,6 +6,9 @@ import androidx.lifecycle.viewModelScope
 import com.zhhach.mediaplus.MediaPlusApp
 import com.zhhach.mediaplus.core.download.DownloadedMusicItem
 import com.zhhach.mediaplus.core.download.MusicDownloadStatus
+import com.zhhach.mediaplus.feature.music.data.ImportInputPreview
+import com.zhhach.mediaplus.feature.music.data.PlaylistImportManager
+import com.zhhach.mediaplus.feature.music.data.PlaylistImportProgress
 import com.zhhach.mediaplus.feature.music.model.MusicCollectionInfo
 import com.zhhach.mediaplus.feature.music.model.MusicPlatform
 import com.zhhach.mediaplus.feature.music.model.MusicPlaylist
@@ -13,6 +16,7 @@ import com.zhhach.mediaplus.feature.music.model.MusicQuality
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
 import com.zhhach.mediaplus.feature.music.model.QuarkShareResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +56,7 @@ data class MusicUiState(
     val playlists: List<MusicPlaylist> = emptyList(),
     val selectedPlaylistId: String? = null,
     val pendingAddTracks: List<PlaylistTrack>? = null,
+    val playlistImport: PlaylistImportUiState = PlaylistImportUiState(),
     // Local device music state
     val localTracks: List<PlaylistTrack> = emptyList(),
     val localFilterQuery: String = "",
@@ -59,7 +64,40 @@ data class MusicUiState(
     // Downloaded local music state
     val downloadedItems: List<DownloadedMusicItem> = emptyList(),
     val isDownloadsLoading: Boolean = false,
-    val downloadDirPath: String = ""
+    val downloadDirPath: String = "",
+    // Batch playlist download progress
+    val batchDownload: BatchDownloadProgress? = null
+)
+
+data class BatchDownloadProgress(
+    val playlistName: String,
+    val processed: Int,
+    val total: Int,
+    val enqueued: Int,
+    val skipped: Int,
+    val failed: Int,
+    val currentSongName: String = ""
+)
+
+data class PlaylistImportCompleted(
+    val playlistId: String,
+    val playlistName: String,
+    val sourceLabel: String,
+    val addedCount: Int,
+    val matchedCount: Int,
+    val unmatchedLabels: List<String>
+)
+
+data class PlaylistImportUiState(
+    val visible: Boolean = false,
+    val inputText: String = "",
+    val targetPlaylistId: String? = null,
+    val customPlaylistName: String = "",
+    val preferredPlatform: MusicPlatform = MusicPlatform.MYHKW_WY,
+    val isImporting: Boolean = false,
+    val progress: PlaylistImportProgress? = null,
+    val errorMessage: String? = null,
+    val completed: PlaylistImportCompleted? = null
 )
 
 class MusicViewModel : ViewModel() {
@@ -67,6 +105,7 @@ class MusicViewModel : ViewModel() {
     private val app = MediaPlusApp.getInstance()
     private val repository = app.musicRepository
     private val playlistRepository = app.musicPlaylistRepository
+    private val playlistImportManager = PlaylistImportManager(repository)
     private val audioPlayer = app.audioPlayerManager
     private val downloader = app.appDownloadManager
 
@@ -81,6 +120,8 @@ class MusicViewModel : ViewModel() {
     val playbackState = audioPlayer.state
 
     private var downloadPollJob: Job? = null
+    private var playlistImportJob: Job? = null
+    private var batchDownloadJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -188,6 +229,509 @@ class MusicViewModel : ViewModel() {
             startIndex = startIndex,
             queueTitle = playlist.name
         )
+    }
+
+    // ---------- Playlist Text / Link Import ----------
+
+    fun inspectPlaylistImportInput(raw: String): ImportInputPreview {
+        return playlistImportManager.inspectInput(raw)
+    }
+
+    fun openPlaylistImport(targetPlaylistId: String? = null) {
+        _uiState.update { state ->
+            state.copy(
+                playlistImport = PlaylistImportUiState(
+                    visible = true,
+                    targetPlaylistId = targetPlaylistId,
+                    preferredPlatform = state.playlistImport.preferredPlatform
+                )
+            )
+        }
+    }
+
+    fun dismissPlaylistImport() {
+        if (_uiState.value.playlistImport.isImporting) {
+            playlistImportJob?.cancel()
+            playlistImportJob = null
+        }
+        _uiState.update {
+            it.copy(playlistImport = it.playlistImport.copy(visible = false, isImporting = false, progress = null))
+        }
+    }
+
+    fun updatePlaylistImportInput(text: String) {
+        _uiState.update {
+            it.copy(
+                playlistImport = it.playlistImport.copy(
+                    inputText = text,
+                    errorMessage = null,
+                    completed = null
+                )
+            )
+        }
+    }
+
+    fun updatePlaylistImportTarget(playlistId: String?) {
+        _uiState.update {
+            it.copy(playlistImport = it.playlistImport.copy(targetPlaylistId = playlistId))
+        }
+    }
+
+    fun updatePlaylistImportName(name: String) {
+        _uiState.update {
+            it.copy(playlistImport = it.playlistImport.copy(customPlaylistName = name))
+        }
+    }
+
+    fun updatePlaylistImportPlatform(platform: MusicPlatform) {
+        _uiState.update {
+            it.copy(playlistImport = it.playlistImport.copy(preferredPlatform = platform))
+        }
+    }
+
+    fun cancelPlaylistImport() {
+        playlistImportJob?.cancel()
+        playlistImportJob = null
+        _uiState.update {
+            it.copy(
+                playlistImport = it.playlistImport.copy(
+                    isImporting = false,
+                    progress = null,
+                    errorMessage = "已取消导入"
+                )
+            )
+        }
+    }
+
+    fun startPlaylistImport() {
+        val currentImport = _uiState.value.playlistImport
+        if (currentImport.isImporting) return
+        val raw = currentImport.inputText.trim()
+        if (raw.isEmpty()) {
+            _uiState.update {
+                it.copy(playlistImport = it.playlistImport.copy(errorMessage = "请先粘贴歌单链接或歌曲文字"))
+            }
+            return
+        }
+
+        playlistImportJob?.cancel()
+        playlistImportJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    playlistImport = it.playlistImport.copy(
+                        isImporting = true,
+                        errorMessage = null,
+                        completed = null,
+                        progress = PlaylistImportProgress(
+                            stage = "正在解析歌单内容...",
+                            processed = 0,
+                            total = 0,
+                            matched = 0
+                        )
+                    )
+                )
+            }
+
+            try {
+                val parsed = playlistImportManager.resolveInput(raw)
+                val result = playlistImportManager.matchAndBuildTracks(
+                    parsed = parsed,
+                    preferredPlatform = currentImport.preferredPlatform,
+                    onProgress = { progress ->
+                        _uiState.update { state ->
+                            state.copy(playlistImport = state.playlistImport.copy(progress = progress))
+                        }
+                    }
+                )
+
+                if (result.matchedTracks.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            playlistImport = it.playlistImport.copy(
+                                isImporting = false,
+                                progress = null,
+                                errorMessage = "未能匹配到可播放歌曲，请检查格式或切换匹配线路后重试"
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                val targetId = currentImport.targetPlaylistId
+                val finalPlaylist: MusicPlaylist = if (targetId != null && _uiState.value.playlists.any { it.id == targetId }) {
+                    _uiState.value.playlists.first { it.id == targetId }
+                } else {
+                    val chosenName = currentImport.customPlaylistName.trim()
+                        .ifBlank { result.suggestedName.ifBlank { "导入歌单" } }
+                    playlistRepository.createPlaylist(chosenName)
+                }
+
+                val added = playlistRepository.addTracksToPlaylist(finalPlaylist.id, result.matchedTracks)
+                _uiState.update { state ->
+                    state.copy(
+                        toastMessage = "已导入 $added 首歌曲到「${finalPlaylist.name}」",
+                        playlistImport = state.playlistImport.copy(
+                            isImporting = false,
+                            progress = null,
+                            errorMessage = null,
+                            completed = PlaylistImportCompleted(
+                                playlistId = finalPlaylist.id,
+                                playlistName = finalPlaylist.name,
+                                sourceLabel = result.sourceLabel,
+                                addedCount = added,
+                                matchedCount = result.matchedTracks.size,
+                                unmatchedLabels = result.unmatchedLabels
+                            )
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        playlistImport = it.playlistImport.copy(
+                            isImporting = false,
+                            progress = null,
+                            errorMessage = t.localizedMessage ?: "歌单解析失败，请稍后重试"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun openImportedPlaylist(playlistId: String) {
+        _uiState.update {
+            it.copy(
+                activeTab = MusicSubTab.PLAYLISTS,
+                selectedPlaylistId = playlistId,
+                playlistImport = it.playlistImport.copy(visible = false)
+            )
+        }
+    }
+
+    fun downloadImportedPlaylist(playlistId: String, preferLossless: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                activeTab = MusicSubTab.PLAYLISTS,
+                selectedPlaylistId = playlistId,
+                playlistImport = it.playlistImport.copy(visible = false)
+            )
+        }
+        downloadPlaylist(playlistId, preferLossless = preferLossless)
+    }
+
+    fun cancelBatchDownload() {
+        batchDownloadJob?.cancel()
+        batchDownloadJob = null
+        _uiState.update {
+            it.copy(
+                batchDownload = null,
+                toastMessage = "已停止剩余歌曲的批量下载"
+            )
+        }
+        refreshDownloads(showLoading = false)
+    }
+
+    fun downloadSinglePlaylistTrack(track: PlaylistTrack, preferLossless: Boolean = false) {
+        if (track.isLocal || track.platform == "local") {
+            _uiState.update { it.copy(toastMessage = "该歌曲已是本地音频") }
+            return
+        }
+        if (track.platform == "quark") {
+            _uiState.update { it.copy(toastMessage = "网盘歌曲请在搜索页打开夸克链接下载") }
+            return
+        }
+        _uiState.update { it.copy(resolvingMessage = "正在解析下载链接：${track.name}...") }
+        viewModelScope.launch {
+            val resolved = resolveTrackForDownload(track, preferLossless)
+            if (resolved != null) {
+                runCatching {
+                    val song = resolved.song
+                    downloader.enqueueMusicDownload(
+                        url = resolved.url,
+                        songName = song.name.ifBlank { track.name },
+                        artist = song.artist.ifBlank { track.artist },
+                        albumName = song.albumName.ifBlank { track.albumName },
+                        picUrl = song.picUrl.ifBlank { track.picUrl },
+                        displayTitle = song.displayFileName,
+                        extension = resolved.extension,
+                        qualityBadge = resolved.qualityBadge
+                    )
+                }.onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            resolvingMessage = null,
+                            toastMessage = "已开始下载 (${resolved.qualityBadge})：${track.name}"
+                        )
+                    }
+                    refreshDownloads(showLoading = false)
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            resolvingMessage = null,
+                            toastMessage = "下载失败：${err.localizedMessage ?: "未知错误"}"
+                        )
+                    }
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        resolvingMessage = null,
+                        toastMessage = "未能获取到「${track.name}」的可用下载链接"
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadPlaylist(playlistId: String, preferLossless: Boolean = false) {
+        val playlist = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return
+        val onlineTracks = playlist.tracks.filter {
+            !it.isLocal && it.platform != "local" && it.platform != "quark"
+        }
+        if (onlineTracks.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "该歌单没有可下载的在线歌曲") }
+            return
+        }
+        if (batchDownloadJob?.isActive == true) {
+            _uiState.update { it.copy(toastMessage = "已有批量下载任务正在进行中") }
+            return
+        }
+
+        batchDownloadJob = viewModelScope.launch {
+            val existingDownloadedKeys = runCatching { downloader.getDownloadedMusicList() }
+                .getOrDefault(emptyList())
+                .filter { it.status == MusicDownloadStatus.COMPLETED || it.status == MusicDownloadStatus.DOWNLOADING }
+                .mapTo(HashSet()) { item ->
+                    normalizeDownloadKey(item.record.songName, item.record.artist)
+                }
+
+            val total = onlineTracks.size
+            var processed = 0
+            var enqueued = 0
+            var skipped = 0
+            var failed = 0
+
+            _uiState.update {
+                it.copy(
+                    batchDownload = BatchDownloadProgress(
+                        playlistName = playlist.name,
+                        processed = 0,
+                        total = total,
+                        enqueued = 0,
+                        skipped = 0,
+                        failed = 0,
+                        currentSongName = onlineTracks.first().name
+                    )
+                )
+            }
+
+            try {
+                for ((idx, track) in onlineTracks.withIndex()) {
+                    _uiState.update {
+                        it.copy(
+                            batchDownload = BatchDownloadProgress(
+                                playlistName = playlist.name,
+                                processed = processed,
+                                total = total,
+                                enqueued = enqueued,
+                                skipped = skipped,
+                                failed = failed,
+                                currentSongName = track.name
+                            )
+                        )
+                    }
+
+                    val dedupKey = normalizeDownloadKey(track.name, track.artist)
+                    if (dedupKey in existingDownloadedKeys) {
+                        skipped++
+                        processed++
+                        continue
+                    }
+
+                    if (idx > 0) {
+                        delay(300L)
+                    }
+
+                    val resolved = resolveTrackForDownload(track, preferLossless)
+                    if (resolved != null) {
+                        val enqOk = runCatching {
+                            val song = resolved.song
+                            downloader.enqueueMusicDownload(
+                                url = resolved.url,
+                                songName = song.name.ifBlank { track.name },
+                                artist = song.artist.ifBlank { track.artist },
+                                albumName = song.albumName.ifBlank { track.albumName },
+                                picUrl = song.picUrl.ifBlank { track.picUrl },
+                                displayTitle = song.displayFileName,
+                                extension = resolved.extension,
+                                qualityBadge = resolved.qualityBadge
+                            )
+                        }.isSuccess
+                        if (enqOk) {
+                            existingDownloadedKeys.add(dedupKey)
+                            enqueued++
+                        } else {
+                            failed++
+                        }
+                    } else {
+                        failed++
+                    }
+
+                    processed++
+                    _uiState.update {
+                        it.copy(
+                            batchDownload = BatchDownloadProgress(
+                                playlistName = playlist.name,
+                                processed = processed,
+                                total = total,
+                                enqueued = enqueued,
+                                skipped = skipped,
+                                failed = failed,
+                                currentSongName = track.name
+                            )
+                        )
+                    }
+                    if (enqueued == 1 || processed % 3 == 0) {
+                        refreshDownloads(showLoading = false)
+                    }
+                }
+
+                val summaryParts = buildList {
+                    if (enqueued > 0) add("已加入下载 $enqueued 首")
+                    if (skipped > 0) add("已存在跳过 $skipped 首")
+                    if (failed > 0) add("失败 $failed 首")
+                }.joinToString("，").ifBlank { "无新增下载" }
+
+                _uiState.update {
+                    it.copy(
+                        batchDownload = null,
+                        toastMessage = "「${playlist.name}」$summaryParts"
+                    )
+                }
+                refreshDownloads(showLoading = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (_uiState.value.batchDownload != null) {
+                    _uiState.update { it.copy(batchDownload = null) }
+                }
+            }
+        }
+    }
+
+    private data class ResolvedDownloadPayload(
+        val song: MusicSong,
+        val url: String,
+        val extension: String,
+        val qualityBadge: String
+    )
+
+    private suspend fun resolveTrackForDownload(
+        track: PlaylistTrack,
+        preferLossless: Boolean
+    ): ResolvedDownloadPayload? {
+        val baseSong = track.toMusicSong()
+        val basePlatform = MusicPlatform.entries.firstOrNull { it.id == track.platform }
+            ?: if (track.platform == "myhkw") MusicPlatform.MYHKW_WY else MusicPlatform.KUWO
+
+        val preferredQualities = if (preferLossless) {
+            listOf(
+                MusicQuality("flac", "2000", ""),
+                MusicQuality("mp3", "320", ""),
+                MusicQuality("mp3", "128", "")
+            )
+        } else {
+            listOf(
+                MusicQuality("mp3", "320", ""),
+                MusicQuality("mp3", "128", "")
+            )
+        }
+
+        // 1. Try direct resolution using saved track metadata
+        if (track.songId.isNotBlank()) {
+            for (q in preferredQualities) {
+                if (q.format.equals("flac", ignoreCase = true) && basePlatform != MusicPlatform.KUWO) continue
+                val url = runCatching {
+                    repository.resolveAudioUrl(
+                        song = baseSong,
+                        quality = q,
+                        activePlatform = basePlatform,
+                        allowFallback = !q.format.equals("flac", ignoreCase = true)
+                    )
+                }.getOrNull()
+                if (!url.isNullOrBlank()) {
+                    val ext = detectAudioExtension(url, q.fileExtension)
+                    val badge = if (ext == "flac") "FLAC" else q.badge
+                    return ResolvedDownloadPayload(baseSong, url, ext, badge)
+                }
+            }
+        }
+
+        // 2. Fallback: fresh search by song name + artist across online sources
+        val keyword = listOf(track.name, track.artist)
+            .filter { it.isNotBlank() && it != "未知歌手" && it != "本地音乐" }
+            .joinToString(" ")
+            .trim()
+        if (keyword.isBlank()) return null
+
+        val fallbackPlatforms = if (preferLossless) {
+            listOf(MusicPlatform.KUWO, MusicPlatform.MYHKW_WY, MusicPlatform.MYHKW_KW)
+        } else {
+            listOf(basePlatform, MusicPlatform.MYHKW_WY, MusicPlatform.KUWO, MusicPlatform.MYHKW_KW)
+        }.distinct().filter { it != MusicPlatform.QUARK }
+
+        for (candidatePlatform in fallbackPlatforms) {
+            val found = runCatching {
+                repository.search(keyword, candidatePlatform, page = 1, size = 5).list
+            }.getOrDefault(emptyList())
+            val best = found.firstOrNull { it.name.equals(track.name, ignoreCase = true) }
+                ?: found.firstOrNull()
+                ?: continue
+
+            val candidateQuality = if (preferLossless) {
+                best.qualities.firstOrNull { it.format.equals("flac", ignoreCase = true) }
+                    ?: best.bestPreviewQuality
+                    ?: MusicQuality("mp3", "320", "")
+            } else {
+                best.bestPreviewQuality ?: MusicQuality("mp3", "320", "")
+            }
+            val url = runCatching {
+                repository.resolveAudioUrl(
+                    song = best,
+                    quality = candidateQuality,
+                    activePlatform = candidatePlatform,
+                    allowFallback = true
+                )
+            }.getOrNull()
+            if (!url.isNullOrBlank()) {
+                val ext = detectAudioExtension(url, candidateQuality.fileExtension)
+                val badge = if (ext == "flac") "FLAC" else candidateQuality.badge
+                return ResolvedDownloadPayload(best, url, ext, badge)
+            }
+        }
+        return null
+    }
+
+    private fun detectAudioExtension(url: String, fallbackExt: String): String {
+        val path = url.substringBefore('?').lowercase()
+        return when {
+            path.endsWith(".flac") -> "flac"
+            path.endsWith(".m4a") -> "m4a"
+            path.endsWith(".aac") -> "aac"
+            path.endsWith(".ogg") -> "ogg"
+            path.endsWith(".wav") -> "wav"
+            path.endsWith(".mp3") -> "mp3"
+            else -> fallbackExt.lowercase().ifBlank { "mp3" }
+        }
+    }
+
+    private fun normalizeDownloadKey(songName: String, artist: String): String {
+        val n = songName.trim().lowercase().replace(Regex("\\s+"), "")
+        val a = artist.trim().lowercase().replace(Regex("\\s+"), "")
+        return "$n|$a"
     }
 
     // ---------- Local Device Music ----------

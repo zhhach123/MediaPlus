@@ -72,6 +72,7 @@ import com.zhhach.mediaplus.feature.movie.model.CloudDriveType
 import com.zhhach.mediaplus.feature.movie.model.LibvioCategory
 import com.zhhach.mediaplus.feature.movie.model.LibvioDetail
 import com.zhhach.mediaplus.feature.movie.model.LibvioItem
+import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 import com.zhhach.mediaplus.feature.movie.model.LibvioResolvedCloudLink
 import com.zhhach.mediaplus.feature.movie.model.LibvioResourceEntry
 
@@ -203,6 +204,7 @@ private fun LibvioPosterCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .tvFocusableCard(shape = RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
         Box(

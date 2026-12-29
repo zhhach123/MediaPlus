@@ -434,13 +434,44 @@ class AudioPlayerManager(private val appContext: Context) {
         if (track.uri.isNotBlank()) return track.uri
         if (track.isLocal) return null
         return withContext(Dispatchers.IO) {
-            runCatching {
-                val repo = MediaPlusApp.getInstance().musicRepository
-                val platform = MusicPlatform.entries.firstOrNull { it.id == track.platform }
-                    ?: MusicPlatform.KUWO
-                val quality = song.bestPreviewQuality ?: return@runCatching null
-                repo.resolveAudioUrl(song, quality, platform, allowFallback = true)
-            }.getOrNull()
+            val repo = MediaPlusApp.getInstance().musicRepository
+            val platform = MusicPlatform.entries.firstOrNull { it.id == track.platform }
+                ?: if (track.platform == "myhkw") MusicPlatform.MYHKW_WY else MusicPlatform.KUWO
+            val quality = song.bestPreviewQuality
+
+            // 1. Try direct resolution with saved songId/sign
+            if (track.songId.isNotBlank() && quality != null) {
+                val direct = runCatching {
+                    repo.resolveAudioUrl(song, quality, platform, allowFallback = true)
+                }.getOrNull()
+                if (!direct.isNullOrBlank()) return@withContext direct
+            }
+
+            // 2. Fallback: re-search by song name + artist (handles expired sign/time on saved playlists)
+            val keyword = listOf(track.name, track.artist)
+                .filter { it.isNotBlank() && it != "未知歌手" && it != "本地音乐" }
+                .joinToString(" ")
+                .trim()
+            if (keyword.isBlank()) return@withContext null
+
+            val fallbackPlatforms = listOf(platform, MusicPlatform.MYHKW_WY, MusicPlatform.KUWO, MusicPlatform.MYHKW_KW)
+                .distinct()
+                .filter { it != MusicPlatform.QUARK }
+
+            for (candidatePlatform in fallbackPlatforms) {
+                val found = runCatching {
+                    repo.search(keyword, candidatePlatform, page = 1, size = 5).list
+                }.getOrDefault(emptyList())
+                val best = found.firstOrNull {
+                    it.name.equals(track.name, ignoreCase = true)
+                } ?: found.firstOrNull() ?: continue
+                val bestQuality = best.bestPreviewQuality ?: continue
+                val resolved = runCatching {
+                    repo.resolveAudioUrl(best, bestQuality, candidatePlatform, allowFallback = true)
+                }.getOrNull()
+                if (!resolved.isNullOrBlank()) return@withContext resolved
+            }
+            null
         }
     }
 
@@ -454,7 +485,7 @@ class AudioPlayerManager(private val appContext: Context) {
             } else {
                 val repo = MediaPlusApp.getInstance().musicRepository
                 val platform = MusicPlatform.entries.firstOrNull { it.id == track.platform }
-                    ?: MusicPlatform.KUWO
+                    ?: if (track.platform == "myhkw") MusicPlatform.MYHKW_WY else MusicPlatform.KUWO
                 runCatching { repo.getLyric(song, platform) }.getOrDefault("")
             }
         }

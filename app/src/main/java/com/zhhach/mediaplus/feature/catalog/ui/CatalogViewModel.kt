@@ -6,6 +6,7 @@ import com.zhhach.mediaplus.MediaPlusApp
 import com.zhhach.mediaplus.feature.catalog.model.CatalogDetail
 import com.zhhach.mediaplus.feature.catalog.model.CatalogFacet
 import com.zhhach.mediaplus.feature.catalog.model.CatalogItem
+import com.zhhach.mediaplus.feature.catalog.model.CatalogMatchMode
 import com.zhhach.mediaplus.feature.catalog.model.CatalogSortOrder
 import com.zhhach.mediaplus.feature.catalog.model.CatalogStats
 import kotlinx.coroutines.Job
@@ -24,6 +25,7 @@ data class CatalogUiState(
     val query: String = "",
     val selectedCategories: List<String> = emptyList(),
     val selectedActors: List<String> = emptyList(),
+    val matchMode: CatalogMatchMode = CatalogMatchMode.ALL,
     val sortOrder: CatalogSortOrder = CatalogSortOrder.DATE_DESC,
     val onlyWithLinks: Boolean = false,
     val onlyFavorites: Boolean = false,
@@ -64,6 +66,7 @@ class CatalogViewModel : ViewModel() {
                     query = "",
                     categories = emptyList(),
                     actors = emptyList(),
+                    matchMode = _uiState.value.matchMode,
                     sortOrder = _uiState.value.sortOrder,
                     onlyWithLinks = _uiState.value.onlyWithLinks,
                     onlyFavorites = _uiState.value.onlyFavorites,
@@ -117,6 +120,14 @@ class CatalogViewModel : ViewModel() {
         if (_uiState.value.sortOrder == order) return
         _uiState.update { it.copy(sortOrder = order) }
         reloadFromFirstPage()
+    }
+
+    fun setMatchMode(mode: CatalogMatchMode) {
+        if (_uiState.value.matchMode == mode) return
+        _uiState.update { it.copy(matchMode = mode) }
+        if (_uiState.value.selectedCategories.size > 1 || _uiState.value.selectedActors.size > 1) {
+            reloadFromFirstPage()
+        }
     }
 
     fun toggleOnlyWithLinks() {
@@ -232,6 +243,7 @@ class CatalogViewModel : ViewModel() {
                     query = cur.query,
                     categories = cur.selectedCategories,
                     actors = cur.selectedActors,
+                    matchMode = cur.matchMode,
                     sortOrder = cur.sortOrder,
                     onlyWithLinks = cur.onlyWithLinks,
                     onlyFavorites = cur.onlyFavorites,
@@ -265,6 +277,7 @@ class CatalogViewModel : ViewModel() {
                     query = cur.query,
                     categories = cur.selectedCategories,
                     actors = cur.selectedActors,
+                    matchMode = cur.matchMode,
                     sortOrder = cur.sortOrder,
                     onlyWithLinks = cur.onlyWithLinks,
                     onlyFavorites = cur.onlyFavorites,
