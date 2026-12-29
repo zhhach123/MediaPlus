@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Warning
@@ -69,16 +68,15 @@ internal fun PlaylistImportDialog(
     onTargetPlaylistChange: (String?) -> Unit,
     onCustomNameChange: (String) -> Unit,
     onPlatformChange: (MusicPlatform) -> Unit,
+    onPreferLosslessChange: (Boolean) -> Unit,
     onStartImport: () -> Unit,
     onCancelImport: () -> Unit,
     onOpenPlaylist: (String) -> Unit,
-    onDownloadAll: (playlistId: String, preferLossless: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val preview = remember(state.inputText) { inspectInput(state.inputText) }
     var showUnmatchedList by remember(state.completed) { mutableStateOf(false) }
-    var preferLosslessDownload by remember { mutableStateOf(false) }
 
     val matchPlatforms = remember {
         listOf(MusicPlatform.MYHKW_WY, MusicPlatform.KUWO, MusicPlatform.MYHKW_KW)
@@ -338,6 +336,29 @@ internal fun PlaylistImportDialog(
                         }
                     }
 
+                    // Download Quality Selection (batch import downloads songs locally before creating the playlist)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "本地下载音质（下载完成后自动组成纯本地歌单）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = !state.preferLossless,
+                                onClick = { onPreferLosslessChange(false) },
+                                enabled = !state.isImporting,
+                                label = { Text("高品质 320K") }
+                            )
+                            FilterChip(
+                                selected = state.preferLossless,
+                                onClick = { onPreferLosslessChange(true) },
+                                enabled = !state.isImporting,
+                                label = { Text("优先无损 FLAC") }
+                            )
+                        }
+                    }
+
                     // Live Progress
                     if (state.isImporting) {
                         val prog = state.progress
@@ -362,8 +383,9 @@ internal fun PlaylistImportDialog(
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                     if (prog != null && prog.total > 0) {
+                                        val doneLabel = if (prog.stage.contains("下载")) "已就绪" else "已匹配"
                                         Text(
-                                            text = "${prog.processed}/${prog.total} · 已匹配 ${prog.matched} 首",
+                                            text = "${prog.processed}/${prog.total} · $doneLabel ${prog.matched} 首",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -445,12 +467,17 @@ internal fun PlaylistImportDialog(
                                     )
                                 }
                                 Text(
-                                    text = "成功匹配 ${done.matchedCount} 首，新增 ${done.addedCount} 首到「${done.playlistName}」" +
-                                        if (done.unmatchedLabels.isNotEmpty()) {
-                                            "（${done.unmatchedLabels.size} 首未匹配）"
-                                        } else {
-                                            ""
-                                        },
+                                    text = buildString {
+                                        append("已将 ${done.addedCount} 首本地歌曲加入「${done.playlistName}」")
+                                        val detailParts = buildList {
+                                            if (done.downloadedCount > 0) add("新下载 ${done.downloadedCount} 首")
+                                            if (done.reusedLocalCount > 0) add("复用已下载 ${done.reusedLocalCount} 首")
+                                            if (done.unmatchedLabels.isNotEmpty()) add("未导入 ${done.unmatchedLabels.size} 首")
+                                        }
+                                        if (detailParts.isNotEmpty()) {
+                                            append("（${detailParts.joinToString("，")}）")
+                                        }
+                                    },
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 if (done.unmatchedLabels.isNotEmpty()) {
@@ -459,7 +486,7 @@ internal fun PlaylistImportDialog(
                                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                                     ) {
                                         Text(
-                                            text = if (showUnmatchedList) "收起未匹配列表" else "查看 ${done.unmatchedLabels.size} 首未匹配歌曲",
+                                            text = if (showUnmatchedList) "收起未导入列表" else "查看 ${done.unmatchedLabels.size} 首未导入歌曲",
                                             style = MaterialTheme.typography.labelMedium
                                         )
                                     }
@@ -472,35 +499,15 @@ internal fun PlaylistImportDialog(
                                         )
                                     }
                                 }
-                                FilterChip(
-                                    selected = preferLosslessDownload,
-                                    onClick = { preferLosslessDownload = !preferLosslessDownload },
-                                    label = {
-                                        Text(
-                                            text = if (preferLosslessDownload) "下载音质：优先无损 FLAC" else "下载音质：高品质 320K（点击切换无损）",
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                )
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    if (done.matchedCount > 0) {
-                                        Button(
-                                            onClick = { onDownloadAll(done.playlistId, preferLosslessDownload) },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("一键下载全部", maxLines = 1)
-                                        }
-                                    }
-                                    FilledTonalButton(
+                                    Button(
                                         onClick = { onOpenPlaylist(done.playlistId) },
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                     ) {
-                                        Text("打开歌单", maxLines = 1)
+                                        Text("打开本地歌单", maxLines = 1)
                                     }
                                     TextButton(
                                         onClick = { onInputChange("") },
@@ -541,7 +548,7 @@ internal fun PlaylistImportDialog(
                         shape = RoundedCornerShape(24.dp)
                     ) {
                         Text(
-                            text = "一键导入",
+                            text = "下载并导入本地歌单",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )

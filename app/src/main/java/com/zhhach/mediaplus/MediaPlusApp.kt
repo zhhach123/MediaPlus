@@ -18,6 +18,8 @@ import com.zhhach.mediaplus.feature.catalog.data.CatalogRepository
 import com.zhhach.mediaplus.feature.movie.data.LibvioRepository
 import com.zhhach.mediaplus.feature.movie.data.MagnetSearchRepository
 import com.zhhach.mediaplus.feature.movie.data.OnlineMovieRepository
+import com.zhhach.mediaplus.feature.music.data.LocalAudioCoverFetcherFactory
+import com.zhhach.mediaplus.feature.music.data.LocalAudioCoverKeyer
 import com.zhhach.mediaplus.feature.music.data.MusicPlaylistRepository
 import com.zhhach.mediaplus.feature.music.data.MusicRepository
 
@@ -64,6 +66,8 @@ class MediaPlusApp : Application(), SingletonImageLoader.Factory {
             .build()
         return ImageLoader.Builder(context)
             .components {
+                add(LocalAudioCoverKeyer())
+                add(LocalAudioCoverFetcherFactory(this@MediaPlusApp))
                 add(OkHttpNetworkFetcherFactory(callFactory = { imageClient }))
             }
             .build()

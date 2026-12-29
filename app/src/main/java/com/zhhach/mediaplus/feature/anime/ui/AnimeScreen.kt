@@ -2,6 +2,7 @@ package com.zhhach.mediaplus.feature.anime.ui
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -71,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -80,6 +83,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.zhhach.mediaplus.BuildConfig
 import com.zhhach.mediaplus.feature.anime.model.AnimeDetail
 import com.zhhach.mediaplus.feature.anime.model.AnimeEpisode
 import com.zhhach.mediaplus.feature.anime.model.AnimeFavorite
@@ -87,6 +91,8 @@ import com.zhhach.mediaplus.feature.anime.model.AnimeHistoryItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeSourceId
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.ui.theme.LocalIsTv
+import com.zhhach.mediaplus.ui.theme.tvFocusRing
 import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -147,45 +153,51 @@ fun AnimeScreen(
         return
     }
 
+    val isTvEdition = BuildConfig.IS_TV_EDITION
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "动漫番剧",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Row {
-                if (state.activeTab == AnimeSubTab.HOME ||
-                    state.activeTab == AnimeSubTab.SCHEDULE ||
-                    state.activeTab == AnimeSubTab.SEARCH
-                ) {
-                    IconButton(onClick = {
-                        when (state.activeTab) {
-                            AnimeSubTab.HOME -> viewModel.loadHome()
-                            AnimeSubTab.SCHEDULE -> viewModel.loadWeekData()
-                            AnimeSubTab.SEARCH -> viewModel.search()
-                            else -> Unit
+        if (!isTvEdition) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "动漫番剧",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Row {
+                    if (state.activeTab == AnimeSubTab.HOME ||
+                        state.activeTab == AnimeSubTab.SCHEDULE ||
+                        state.activeTab == AnimeSubTab.SEARCH
+                    ) {
+                        IconButton(onClick = {
+                            when (state.activeTab) {
+                                AnimeSubTab.HOME -> viewModel.loadHome()
+                                AnimeSubTab.SCHEDULE -> viewModel.loadWeekData()
+                                AnimeSubTab.SEARCH -> viewModel.search()
+                                else -> Unit
+                            }
+                        }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
                         }
-                    }) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
+                    }
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "设置")
                     }
                 }
-                IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Rounded.Settings, contentDescription = "设置")
-                }
             }
-        }
 
-        Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+        } else {
+            Spacer(modifier = Modifier.height(6.dp))
+        }
 
         // Sub-tabs: 推荐 / 追番表 / 搜索 / 收藏 / 记录
         val tabIndex = AnimeSubTab.entries.indexOf(state.activeTab)
@@ -316,15 +328,20 @@ private fun AnimeFavoritesTab(
         return
     }
 
+    val isTv = LocalIsTv.current
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
+        columns = if (isTv) GridCells.Adaptive(minSize = 128.dp) else GridCells.Fixed(3),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 16.dp)
     ) {
         items(favorites, key = { "${it.sourceId}-${it.detailUrl}" }) { fav ->
             val source = fav.resolveSource()
-            Column(modifier = Modifier.clickable { onOpenFavorite(fav) }) {
+            Column(
+                modifier = Modifier
+                    .tvFocusableCard(shape = RoundedCornerShape(12.dp))
+                    .clickable { onOpenFavorite(fav) }
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -792,34 +809,158 @@ private fun AnimeSearchTab(
     onAnimeClick: (AnimeItem) -> Unit
 ) {
     val focusManager = LocalFocusManager.current
+    val isTv = LocalIsTv.current
+    var showTvSearchDialog by remember { mutableStateOf(false) }
+    var draftQuery by remember(state.searchQuery) { mutableStateOf(state.searchQuery) }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            placeholder = { Text("在 ${state.activeSource.displayName} 中搜索动漫...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (state.searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { onQueryChange("") }) {
-                            Icon(Icons.Rounded.Clear, contentDescription = "清空")
+        if (isTv) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .tvFocusRing(shape = RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            draftQuery = state.searchQuery
+                            showTvSearchDialog = true
+                        },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = state.searchQuery.ifBlank { "在 ${state.activeSource.displayName} 中搜索动漫..." },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (state.searchQuery.isBlank()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = "按确定搜索",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
                     }
-                    TextButton(onClick = {
-                        focusManager.clearFocus()
-                        onSearch(null)
-                    }) { Text("搜索") }
                 }
-            },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = {
-                focusManager.clearFocus()
-                onSearch(null)
-            })
-        )
+                if (state.searchQuery.isNotEmpty()) {
+                    IconButton(
+                        onClick = { onQueryChange("") },
+                        modifier = Modifier.tvFocusRing(shape = RoundedCornerShape(10.dp), includeChildFocus = true)
+                    ) {
+                        Icon(Icons.Rounded.Clear, contentDescription = "清空")
+                    }
+                }
+            }
+
+            if (showTvSearchDialog) {
+                val focusRequester = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    focusRequester.requestFocus()
+                }
+                AlertDialog(
+                    onDismissRequest = { showTvSearchDialog = false },
+                    title = { Text("搜索动漫") },
+                    text = {
+                        OutlinedTextField(
+                            value = draftQuery,
+                            onValueChange = { draftQuery = it.replace("\n", "") },
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    "在 ${state.activeSource.displayName} 中搜索动漫...",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = {
+                                onQueryChange(draftQuery)
+                                showTvSearchDialog = false
+                                onSearch(draftQuery)
+                            }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            onQueryChange(draftQuery)
+                            showTvSearchDialog = false
+                            onSearch(draftQuery)
+                        }) {
+                            Text("搜索")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showTvSearchDialog = false }) {
+                            Text("取消")
+                        }
+                    }
+                )
+            }
+        } else {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = onQueryChange,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                placeholder = { Text("在 ${state.activeSource.displayName} 中搜索动漫...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { onQueryChange("") }) {
+                                Icon(Icons.Rounded.Clear, contentDescription = "清空")
+                            }
+                        }
+                        TextButton(onClick = {
+                            focusManager.clearFocus()
+                            onSearch(null)
+                        }) { Text("搜索") }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    focusManager.clearFocus()
+                    onSearch(null)
+                })
+            )
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -860,7 +1001,7 @@ private fun AnimeSearchTab(
 
             else -> {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                    columns = if (isTv) GridCells.Adaptive(minSize = 128.dp) else GridCells.Fixed(3),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 16.dp)

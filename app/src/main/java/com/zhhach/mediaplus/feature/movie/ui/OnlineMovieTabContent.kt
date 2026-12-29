@@ -24,13 +24,23 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -57,16 +67,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.zhhach.mediaplus.BuildConfig
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieCategory
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieEpisode
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieFavorite
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieItem
+import com.zhhach.mediaplus.ui.theme.LocalIsTv
 import com.zhhach.mediaplus.ui.theme.tvFocusableCard
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieSource
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieWatchRecord
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun OnlineMovieBrowseTab(
     state: MovieUiState,
+    onSelectSection: (OnlineMovieSection) -> Unit,
     onQueryChange: (String) -> Unit,
     onSearch: (String?) -> Unit,
     onToggleSearchAll: () -> Unit,
@@ -74,19 +91,160 @@ fun OnlineMovieBrowseTab(
     onSelectCategory: (OnlineMovieCategory) -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
-    onOpenItem: (OnlineMovieItem) -> Unit
+    onOpenItem: (OnlineMovieItem) -> Unit,
+    onOpenFavorite: (OnlineMovieFavorite) -> Unit,
+    onRemoveFavorite: (String) -> Unit,
+    onOpenWatchRecord: (OnlineMovieWatchRecord) -> Unit,
+    onRemoveWatchRecord: (String) -> Unit,
+    onClearWatchHistory: () -> Unit
 ) {
+    val isTv = LocalIsTv.current
     Column(modifier = Modifier.fillMaxSize()) {
-        CompactMovieSearchBar(
-            query = state.onlineQuery,
-            placeholder = "搜索电影 / 剧集 / 综艺 / 动漫，直连在线播...",
-            onQueryChange = onQueryChange,
-            onSearch = { onSearch(null) }
-        )
+        if (isTv) {
+            // TV: Section switcher + search bar on a single row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OnlineMovieSection.entries.forEach { section ->
+                    val count = when (section) {
+                        OnlineMovieSection.FAVORITES -> state.onlineFavorites.size
+                        OnlineMovieSection.HISTORY -> state.onlineWatchHistory.size
+                        OnlineMovieSection.BROWSE -> 0
+                    }
+                    val label = if (count > 0) "${section.label}($count)" else section.label
+                    val icon = when (section) {
+                        OnlineMovieSection.BROWSE -> Icons.Rounded.Movie
+                        OnlineMovieSection.FAVORITES -> Icons.Rounded.Favorite
+                        OnlineMovieSection.HISTORY -> Icons.Rounded.History
+                    }
+                    FilterChip(
+                        selected = state.onlineSection == section,
+                        onClick = { onSelectSection(section) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text(label, maxLines = 1) }
+                    )
+                }
+                if (state.onlineSection == OnlineMovieSection.BROWSE) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    CompactMovieSearchBar(
+                        query = state.onlineQuery,
+                        placeholder = "搜索电影 / 剧集 / 综艺 / 动漫...",
+                        onQueryChange = onQueryChange,
+                        onSearch = { onSearch(null) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+        } else if (state.onlineSection == OnlineMovieSection.BROWSE) {
+            // Mobile browse: combine Search Bar + Favorites/History icon buttons into ONE compact row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CompactMovieSearchBar(
+                    query = state.onlineQuery,
+                    placeholder = "搜索电影 / 剧集 / 综艺 / 动漫...",
+                    onQueryChange = onQueryChange,
+                    onSearch = { onSearch(null) },
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectSection(OnlineMovieSection.FAVORITES) }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.FavoriteBorder,
+                            contentDescription = "收藏",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectSection(OnlineMovieSection.HISTORY) }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = "播放记录",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+        } else {
+            // Mobile Favorites / History compact bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OnlineMovieSection.entries.forEach { section ->
+                    val count = when (section) {
+                        OnlineMovieSection.FAVORITES -> state.onlineFavorites.size
+                        OnlineMovieSection.HISTORY -> state.onlineWatchHistory.size
+                        OnlineMovieSection.BROWSE -> 0
+                    }
+                    val label = if (count > 0) "${section.label}($count)" else section.label
+                    FilterChip(
+                        selected = state.onlineSection == section,
+                        onClick = { onSelectSection(section) },
+                        modifier = Modifier.height(32.dp),
+                        label = { Text(label, maxLines = 1, style = MaterialTheme.typography.labelMedium) }
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+        }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        when (state.onlineSection) {
+            OnlineMovieSection.FAVORITES -> {
+                OnlineMovieFavoritesGrid(
+                    favorites = state.onlineFavorites,
+                    isTv = isTv,
+                    onOpenFavorite = onOpenFavorite,
+                    onRemoveFavorite = onRemoveFavorite
+                )
+                return
+            }
+
+            OnlineMovieSection.HISTORY -> {
+                OnlineMovieHistoryList(
+                    history = state.onlineWatchHistory,
+                    onOpenRecord = onOpenWatchRecord,
+                    onRemoveRecord = onRemoveWatchRecord,
+                    onClearHistory = onClearWatchHistory
+                )
+                return
+            }
+
+            OnlineMovieSection.BROWSE -> Unit
+        }
 
         // Source switcher + all-source search toggle + refresh
+        val chipHeight = if (isTv) 36.dp else 30.dp
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -99,8 +257,12 @@ fun OnlineMovieBrowseTab(
                     FilterChip(
                         selected = state.onlineSearchAllSources,
                         onClick = onToggleSearchAll,
+                        modifier = Modifier.height(chipHeight),
                         label = {
-                            Text(if (state.onlineSearchAllSources) "全源搜:开" else "全源搜:关")
+                            Text(
+                                text = if (state.onlineSearchAllSources) "全源搜:开" else "全源搜:关",
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                     )
                 }
@@ -108,12 +270,16 @@ fun OnlineMovieBrowseTab(
                     FilterChip(
                         selected = state.activeOnlineSource?.id == source.id,
                         onClick = { onSelectSource(source) },
-                        label = { Text(source.name) }
+                        modifier = Modifier.height(chipHeight),
+                        label = { Text(source.name, style = MaterialTheme.typography.labelMedium) }
                     )
                 }
             }
-            IconButton(onClick = onRefresh) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "刷新", modifier = Modifier.size(19.dp))
             }
         }
 
@@ -189,6 +355,7 @@ fun OnlineMovieBrowseTab(
                 }
             }
         } else if (state.onlineCategories.size > 1) {
+            Spacer(modifier = Modifier.height(4.dp))
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -197,7 +364,8 @@ fun OnlineMovieBrowseTab(
                     FilterChip(
                         selected = state.selectedOnlineCategory.id == cat.id,
                         onClick = { onSelectCategory(cat) },
-                        label = { Text(cat.name) }
+                        modifier = Modifier.height(chipHeight),
+                        label = { Text(cat.name, style = MaterialTheme.typography.labelMedium) }
                     )
                 }
             }
@@ -251,7 +419,7 @@ fun OnlineMovieBrowseTab(
 
             else -> {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                    columns = if (isTv) GridCells.Adaptive(minSize = 128.dp) else GridCells.Fixed(3),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 16.dp),
@@ -269,7 +437,7 @@ fun OnlineMovieBrowseTab(
                         !(state.isOnlineSearchMode && state.onlineSearchAllSources) &&
                         state.onlinePage < state.onlinePageCount
                     if (canLoadMore) {
-                        item(span = { GridItemSpan(3) }) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -380,6 +548,8 @@ fun OnlineMovieDetailView(
     isLoadingLines: Boolean,
     linesError: String?,
     watchRecord: OnlineMovieWatchRecord?,
+    isFavorited: Boolean,
+    onToggleFavorite: () -> Unit,
     onBack: () -> Unit,
     onRetryLoadLines: () -> Unit,
     onPlayEpisode: (episode: OnlineMovieEpisode, lineIndex: Int, episodeIndex: Int) -> Unit,
@@ -426,6 +596,13 @@ fun OnlineMovieDetailView(
                     text = "${item.sourceName} · M3U8 在线播放",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
+                )
+            }
+            IconButton(onClick = onToggleFavorite) {
+                Icon(
+                    imageVector = if (isFavorited) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = if (isFavorited) "取消收藏" else "加入收藏",
+                    tint = if (isFavorited) Color(0xFFE53935) else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -498,6 +675,23 @@ fun OnlineMovieDetailView(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        FilledTonalButton(
+                            onClick = onToggleFavorite,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isFavorited) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                contentDescription = null,
+                                tint = if (isFavorited) Color(0xFFE53935) else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isFavorited) "已收藏" else "加入收藏",
+                                style = MaterialTheme.typography.labelMedium
                             )
                         }
                     }
@@ -607,18 +801,20 @@ fun OnlineMovieDetailView(
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            FilterChip(
-                                selected = cacheMode,
-                                onClick = { cacheMode = !cacheMode },
-                                leadingIcon = {
-                                    Icon(
-                                        Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                },
-                                label = { Text(if (cacheMode) "退出缓存" else "缓存") }
-                            )
+                            if (!BuildConfig.IS_TV_EDITION) {
+                                FilterChip(
+                                    selected = cacheMode,
+                                    onClick = { cacheMode = !cacheMode },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Download,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = { Text(if (cacheMode) "退出缓存" else "缓存") }
+                                )
+                            }
                             if (rawEpisodes.size > 1) {
                                 TextButton(onClick = { reverseOrder = !reverseOrder }) {
                                     Icon(
@@ -713,5 +909,332 @@ fun OnlineMovieDetailView(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun OnlineMovieFavoritesGrid(
+    favorites: List<OnlineMovieFavorite>,
+    isTv: Boolean,
+    onOpenFavorite: (OnlineMovieFavorite) -> Unit,
+    onRemoveFavorite: (String) -> Unit
+) {
+    if (favorites.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FavoriteBorder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.size(48.dp)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "暂无收藏影视",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "在影视详情页点击收藏按钮即可保存到这里",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
+
+    LazyVerticalGrid(
+        columns = if (isTv) GridCells.Adaptive(minSize = 128.dp) else GridCells.Fixed(3),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 16.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(favorites, key = { it.uniqueKey }) { fav ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvFocusableCard(shape = RoundedCornerShape(12.dp))
+                    .clickable { onOpenFavorite(fav) }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.7f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    AsyncImage(
+                        model = fav.coverUrl,
+                        contentDescription = fav.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (fav.sourceName.isNotBlank()) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(bottomEnd = 8.dp),
+                            modifier = Modifier.align(Alignment.TopStart)
+                        ) {
+                            Text(
+                                text = fav.sourceName.removeSuffix("影视").take(4),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .clickable { onRemoveFavorite(fav.uniqueKey) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "取消收藏",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    if (fav.remarks.isNotBlank()) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.72f),
+                            shape = RoundedCornerShape(topStart = 8.dp, bottomEnd = 12.dp),
+                            modifier = Modifier.align(Alignment.BottomEnd)
+                        ) {
+                            Text(
+                                text = fav.remarks,
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = fav.title,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlineMovieHistoryList(
+    history: List<OnlineMovieWatchRecord>,
+    onOpenRecord: (OnlineMovieWatchRecord) -> Unit,
+    onRemoveRecord: (String) -> Unit,
+    onClearHistory: () -> Unit
+) {
+    var showClearConfirm by remember { mutableStateOf(false) }
+
+    if (history.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.size(48.dp)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "暂无播放记录",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "观看过的在线影视会自动保存在这里，方便下次快速续播",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "共 ${history.size} 条播放记录",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(onClick = { showClearConfirm = true }) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteSweep,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("清空记录")
+            }
+        }
+
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(bottom = 16.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(history, key = { it.uniqueKey }) { entry ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tvFocusableCard(shape = RoundedCornerShape(14.dp), focusedScale = 1.015f)
+                        .clickable { onOpenRecord(entry) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (entry.coverUrl.isNotBlank()) {
+                            AsyncImage(
+                                model = entry.coverUrl,
+                                contentDescription = entry.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(width = 58.dp, height = 78.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 58.dp, height = 78.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LiveTv,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(12.dp))
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = entry.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "看到：${entry.episodeName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val meta = buildList {
+                                if (entry.sourceName.isNotBlank()) add(entry.sourceName)
+                                add(formatWatchTime(entry.updatedAt))
+                            }.joinToString(" · ")
+                            Text(
+                                text = meta,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        FilledTonalButton(
+                            onClick = { onOpenRecord(entry) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text("续播", style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        IconButton(
+                            onClick = { onRemoveRecord(entry.uniqueKey) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除记录",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("清空播放记录") },
+            text = { Text("确定要清空全部 ${history.size} 条在线影视播放记录吗？收藏列表不受影响。") },
+            confirmButton = {
+                Button(onClick = {
+                    showClearConfirm = false
+                    onClearHistory()
+                }) {
+                    Text("清空")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+private fun formatWatchTime(timestampMs: Long): String {
+    val diffMs = (System.currentTimeMillis() - timestampMs).coerceAtLeast(0L)
+    val mins = diffMs / 60_000L
+    return when {
+        mins < 1 -> "刚刚"
+        mins < 60 -> "${mins}分钟前"
+        mins < 60 * 24 -> "${mins / 60}小时前"
+        else -> SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timestampMs))
     }
 }

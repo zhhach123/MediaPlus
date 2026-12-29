@@ -67,10 +67,65 @@ data class OnlineMoviePageResult(
 data class OnlineMovieWatchRecord(
     val uniqueKey: String,
     val sourceId: String,
+    val sourceName: String = "",
     val vodId: String,
     val title: String,
+    val coverUrl: String = "",
+    val remarks: String = "",
+    val typeName: String = "",
+    val year: String = "",
     val episodeName: String,
     val lineIndex: Int = 0,
     val episodeIndex: Int = 0,
     val updatedAt: Long = System.currentTimeMillis()
-)
+) {
+    fun toOnlineMovieItem(): OnlineMovieItem = OnlineMovieItem(
+        id = vodId,
+        sourceId = sourceId,
+        sourceName = sourceName.ifBlank { sourceId },
+        title = title,
+        coverUrl = coverUrl,
+        remarks = remarks,
+        typeName = typeName,
+        year = year
+    )
+}
+
+@Serializable
+data class OnlineMovieFavorite(
+    val uniqueKey: String,
+    val sourceId: String,
+    val sourceName: String = "",
+    val vodId: String,
+    val title: String,
+    val coverUrl: String = "",
+    val remarks: String = "",
+    val typeName: String = "",
+    val year: String = "",
+    val addedAt: Long = System.currentTimeMillis()
+) {
+    fun toOnlineMovieItem(): OnlineMovieItem = OnlineMovieItem(
+        id = vodId,
+        sourceId = sourceId,
+        sourceName = sourceName.ifBlank { sourceId },
+        title = title,
+        coverUrl = coverUrl,
+        remarks = remarks,
+        typeName = typeName,
+        year = year
+    )
+
+    companion object {
+        fun fromItem(item: OnlineMovieItem): OnlineMovieFavorite = OnlineMovieFavorite(
+            uniqueKey = item.uniqueKey,
+            sourceId = item.sourceId,
+            sourceName = item.sourceName,
+            vodId = item.id,
+            title = item.title,
+            coverUrl = item.coverUrl,
+            remarks = item.remarks,
+            typeName = item.typeName,
+            year = item.year
+        )
+    }
+}

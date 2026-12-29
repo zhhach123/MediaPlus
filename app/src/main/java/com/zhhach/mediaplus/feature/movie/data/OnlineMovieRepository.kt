@@ -5,6 +5,7 @@ import androidx.core.content.edit
 import com.zhhach.mediaplus.core.network.HttpClient
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieCategory
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieEpisode
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieFavorite
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieItem
 import com.zhhach.mediaplus.feature.movie.model.OnlineMoviePageResult
 import com.zhhach.mediaplus.feature.movie.model.OnlineMoviePlayLine
@@ -15,6 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -40,6 +44,12 @@ class OnlineMovieRepository(context: Context) {
     }
 
     private val categoryCache = ConcurrentHashMap<String, List<OnlineMovieCategory>>()
+
+    private val _watchHistory = MutableStateFlow(loadWatchRecords().sortedByDescending { it.updatedAt })
+    val watchHistory: StateFlow<List<OnlineMovieWatchRecord>> = _watchHistory.asStateFlow()
+
+    private val _favorites = MutableStateFlow(loadFavorites().sortedByDescending { it.addedAt })
+    val favorites: StateFlow<List<OnlineMovieFavorite>> = _favorites.asStateFlow()
 
     fun getSources(): List<OnlineMovieSource> {
         val list = BUILTIN_SOURCES.toMutableList()
@@ -100,23 +110,66 @@ class OnlineMovieRepository(context: Context) {
     }
 
     fun getWatchRecord(uniqueKey: String): OnlineMovieWatchRecord? {
-        return loadWatchRecords().firstOrNull { it.uniqueKey == uniqueKey }
+        return _watchHistory.value.firstOrNull { it.uniqueKey == uniqueKey }
     }
 
     fun getRecentWatchRecords(): List<OnlineMovieWatchRecord> {
-        return loadWatchRecords().sortedByDescending { it.updatedAt }
+        return _watchHistory.value
     }
 
     fun saveWatchRecord(record: OnlineMovieWatchRecord) {
         val updated = buildList {
             add(record.copy(updatedAt = System.currentTimeMillis()))
-            loadWatchRecords()
+            _watchHistory.value
                 .filterNot { it.uniqueKey == record.uniqueKey }
                 .take(MAX_WATCH_HISTORY - 1)
                 .forEach { add(it) }
         }
+        _watchHistory.value = updated
         runCatching {
             prefs.edit { putString(KEY_WATCH_HISTORY, json.encodeToString(updated)) }
+        }
+    }
+
+    fun removeWatchRecord(uniqueKey: String) {
+        val updated = _watchHistory.value.filterNot { it.uniqueKey == uniqueKey }
+        _watchHistory.value = updated
+        runCatching {
+            prefs.edit { putString(KEY_WATCH_HISTORY, json.encodeToString(updated)) }
+        }
+    }
+
+    fun clearWatchHistory() {
+        _watchHistory.value = emptyList()
+        runCatching {
+            prefs.edit { remove(KEY_WATCH_HISTORY) }
+        }
+    }
+
+    fun isFavorite(uniqueKey: String): Boolean {
+        return _favorites.value.any { it.uniqueKey == uniqueKey }
+    }
+
+    fun toggleFavorite(item: OnlineMovieItem): Boolean {
+        val current = _favorites.value
+        val exists = current.any { it.uniqueKey == item.uniqueKey }
+        val updated = if (exists) {
+            current.filterNot { it.uniqueKey == item.uniqueKey }
+        } else {
+            listOf(OnlineMovieFavorite.fromItem(item)) + current
+        }
+        _favorites.value = updated
+        runCatching {
+            prefs.edit { putString(KEY_FAVORITES, json.encodeToString(updated)) }
+        }
+        return !exists
+    }
+
+    fun removeFavorite(uniqueKey: String) {
+        val updated = _favorites.value.filterNot { it.uniqueKey == uniqueKey }
+        _favorites.value = updated
+        runCatching {
+            prefs.edit { putString(KEY_FAVORITES, json.encodeToString(updated)) }
         }
     }
 
@@ -124,6 +177,13 @@ class OnlineMovieRepository(context: Context) {
         val raw = prefs.getString(KEY_WATCH_HISTORY, null) ?: return emptyList()
         return runCatching {
             json.decodeFromString<List<OnlineMovieWatchRecord>>(raw)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun loadFavorites(): List<OnlineMovieFavorite> {
+        val raw = prefs.getString(KEY_FAVORITES, null) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString<List<OnlineMovieFavorite>>(raw)
         }.getOrDefault(emptyList())
     }
 
@@ -733,9 +793,10 @@ class OnlineMovieRepository(context: Context) {
         private const val KEY_CUSTOM_API_URL = "custom_api_url"
         private const val KEY_CUSTOM_SOURCE_NAME = "custom_source_name"
         private const val KEY_WATCH_HISTORY = "watch_history_v1"
+        private const val KEY_FAVORITES = "online_movie_favorites_v1"
         private const val CUSTOM_SOURCE_ID = "custom"
         const val IKANBOT_SOURCE_ID = "ikanbot"
-        private const val MAX_WATCH_HISTORY = 50
+        private const val MAX_WATCH_HISTORY = 100
         private const val AGGREGATE_SEARCH_TIMEOUT_MS = 6_000L
 
         private val IKANBOT_PLAY_ID_REGEX = Regex("""/play/(\d+)""")

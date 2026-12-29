@@ -72,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
@@ -83,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
+import com.zhhach.mediaplus.BuildConfig
 import com.zhhach.mediaplus.core.download.VideoCacheStatus
 import com.zhhach.mediaplus.core.download.VideoCacheTask
 import com.zhhach.mediaplus.core.util.FormatUtil
@@ -91,6 +94,7 @@ import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
 import com.zhhach.mediaplus.feature.movie.model.TorrentTaskState
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.ui.theme.LocalIsTv
 import com.zhhach.mediaplus.ui.theme.tvFocusRing
 
 @Composable
@@ -173,6 +177,8 @@ fun MovieScreen(
             isLoadingLines = state.isOnlineDetailLoading,
             linesError = state.onlineDetailError,
             watchRecord = state.onlineWatchRecord,
+            isFavorited = state.onlineFavorites.any { it.uniqueKey == selectedItem.uniqueKey },
+            onToggleFavorite = { viewModel.toggleOnlineFavorite(selectedItem) },
             onBack = viewModel::closeOnlineMovieDetail,
             onRetryLoadLines = { viewModel.openOnlineMovieDetail(selectedItem.copy(playLines = emptyList())) },
             onPlayEpisode = { episode, lineIdx, epIdx ->
@@ -224,65 +230,79 @@ fun MovieScreen(
         return
     }
 
+    val isTvEdition = BuildConfig.IS_TV_EDITION
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "影视资源",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Row {
-                IconButton(onClick = { showPasteMagnetDialog = true }) {
-                    Icon(Icons.Rounded.AddLink, contentDescription = "粘贴磁力链接")
-                }
-                IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Rounded.Settings, contentDescription = "设置")
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        val tabIndex = MovieSubTab.entries.indexOf(state.activeTab)
-        val totalDownloadCount = tasks.size + videoCacheTasks.size
-        SecondaryTabRow(selectedTabIndex = tabIndex) {
-            MovieSubTab.entries.forEach { tab ->
-                val title = if (tab == MovieSubTab.TASKS && totalDownloadCount > 0) {
-                    "${tab.label}($totalDownloadCount)"
-                } else tab.label
-                Tab(
-                    selected = state.activeTab == tab,
-                    onClick = { viewModel.selectTab(tab) },
-                    modifier = Modifier.tvFocusRing(
-                        shape = RoundedCornerShape(10.dp),
-                        includeChildFocus = true
-                    ),
-                    text = {
-                        Text(
-                            text = title,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+        if (!isTvEdition) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "影视资源",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
                 )
+                Row {
+                    IconButton(
+                        onClick = { showPasteMagnetDialog = true },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(Icons.Rounded.AddLink, contentDescription = "粘贴磁力链接", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "设置", modifier = Modifier.size(20.dp))
+                    }
+                }
             }
-        }
 
-        Spacer(modifier = Modifier.height(10.dp))
+            val tabIndex = MovieSubTab.entries.indexOf(state.activeTab)
+            val totalDownloadCount = tasks.size + videoCacheTasks.size
+            SecondaryTabRow(selectedTabIndex = tabIndex) {
+                MovieSubTab.entries.forEach { tab ->
+                    val title = if (tab == MovieSubTab.TASKS && totalDownloadCount > 0) {
+                        "${tab.label}($totalDownloadCount)"
+                    } else tab.label
+                    Tab(
+                        selected = state.activeTab == tab,
+                        onClick = { viewModel.selectTab(tab) },
+                        modifier = Modifier
+                            .height(40.dp)
+                            .tvFocusRing(
+                                shape = RoundedCornerShape(10.dp),
+                                includeChildFocus = true
+                            ),
+                        text = {
+                            Text(
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+        } else {
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (state.activeTab) {
+            val effectiveTab = if (isTvEdition) MovieSubTab.ONLINE else state.activeTab
+            when (effectiveTab) {
                 MovieSubTab.ONLINE -> OnlineMovieBrowseTab(
                     state = state,
+                    onSelectSection = viewModel::selectOnlineSection,
                     onQueryChange = viewModel::onOnlineQueryChange,
                     onSearch = viewModel::searchOnlineMovies,
                     onToggleSearchAll = viewModel::toggleOnlineSearchAllSources,
@@ -290,7 +310,12 @@ fun MovieScreen(
                     onSelectCategory = viewModel::selectOnlineCategory,
                     onRefresh = viewModel::refreshOnlineMovies,
                     onLoadMore = viewModel::loadMoreOnlineMovies,
-                    onOpenItem = viewModel::openOnlineMovieDetail
+                    onOpenItem = viewModel::openOnlineMovieDetail,
+                    onOpenFavorite = viewModel::openOnlineFavorite,
+                    onRemoveFavorite = viewModel::removeOnlineFavorite,
+                    onOpenWatchRecord = viewModel::openOnlineWatchRecord,
+                    onRemoveWatchRecord = viewModel::removeOnlineWatchRecord,
+                    onClearWatchHistory = viewModel::clearOnlineWatchHistory
                 )
 
                 MovieSubTab.LIBVIO -> LibvioBrowseTab(
@@ -1186,6 +1211,131 @@ internal fun CompactMovieSearchBar(
     onSearch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isTv = LocalIsTv.current
+    if (isTv) {
+        var showSearchDialog by remember { mutableStateOf(false) }
+        var draftQuery by remember(query) { mutableStateOf(query) }
+
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(40.dp)
+                    .tvFocusRing(shape = RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        draftQuery = query
+                        showSearchDialog = true
+                    },
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = query.ifBlank { placeholder },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (query.isBlank()) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            text = "按确定搜索",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+            if (query.isNotEmpty()) {
+                IconButton(
+                    onClick = { onQueryChange("") },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .tvFocusRing(shape = RoundedCornerShape(10.dp), includeChildFocus = true)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Clear,
+                        contentDescription = "清空搜索",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        if (showSearchDialog) {
+            val focusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                focusRequester.requestFocus()
+            }
+            AlertDialog(
+                onDismissRequest = { showSearchDialog = false },
+                title = { Text("搜索影视") },
+                text = {
+                    OutlinedTextField(
+                        value = draftQuery,
+                        onValueChange = { draftQuery = it.replace("\n", "") },
+                        singleLine = true,
+                        placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            onQueryChange(draftQuery)
+                            showSearchDialog = false
+                            onSearch()
+                        }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        onQueryChange(draftQuery)
+                        showSearchDialog = false
+                        onSearch()
+                    }) {
+                        Text("搜索")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showSearchDialog = false }) {
+                        Text("取消")
+                    }
+                }
+            )
+        }
+        return
+    }
+
     val focusManager = LocalFocusManager.current
     Surface(
         modifier = modifier

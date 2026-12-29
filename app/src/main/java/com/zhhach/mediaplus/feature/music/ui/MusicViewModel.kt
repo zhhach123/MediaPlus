@@ -85,6 +85,8 @@ data class PlaylistImportCompleted(
     val sourceLabel: String,
     val addedCount: Int,
     val matchedCount: Int,
+    val downloadedCount: Int = 0,
+    val reusedLocalCount: Int = 0,
     val unmatchedLabels: List<String>
 )
 
@@ -94,6 +96,7 @@ data class PlaylistImportUiState(
     val targetPlaylistId: String? = null,
     val customPlaylistName: String = "",
     val preferredPlatform: MusicPlatform = MusicPlatform.MYHKW_WY,
+    val preferLossless: Boolean = false,
     val isImporting: Boolean = false,
     val progress: PlaylistImportProgress? = null,
     val errorMessage: String? = null,
@@ -289,6 +292,12 @@ class MusicViewModel : ViewModel() {
         }
     }
 
+    fun updatePlaylistImportPreferLossless(preferLossless: Boolean) {
+        _uiState.update {
+            it.copy(playlistImport = it.playlistImport.copy(preferLossless = preferLossless))
+        }
+    }
+
     fun cancelPlaylistImport() {
         playlistImportJob?.cancel()
         playlistImportJob = null
@@ -350,7 +359,102 @@ class MusicViewModel : ViewModel() {
                             playlistImport = it.playlistImport.copy(
                                 isImporting = false,
                                 progress = null,
-                                errorMessage = "未能匹配到可播放歌曲，请检查格式或切换匹配线路后重试"
+                                errorMessage = "未能匹配到可下载歌曲，请检查格式或切换匹配线路后重试"
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                // Download all matched songs to local storage first; only downloaded local files enter the playlist
+                val existingDownloadedByKey = runCatching { downloader.getDownloadedMusicList() }
+                    .getOrDefault(emptyList())
+                    .filter { it.status == MusicDownloadStatus.COMPLETED && it.playableUri.isNotBlank() }
+                    .associateBy { item ->
+                        normalizeDownloadKey(item.record.songName, item.record.artist)
+                    }
+                    .toMutableMap()
+
+                val localTracksToAdd = mutableListOf<PlaylistTrack>()
+                val failedDownloadLabels = mutableListOf<String>()
+                var newlyDownloadedCount = 0
+                var reusedLocalCount = 0
+                val totalMatched = result.matchedTracks.size
+
+                for ((idx, track) in result.matchedTracks.withIndex()) {
+                    _uiState.update { state ->
+                        state.copy(
+                            playlistImport = state.playlistImport.copy(
+                                progress = PlaylistImportProgress(
+                                    stage = "正在下载到本地",
+                                    processed = idx,
+                                    total = totalMatched,
+                                    matched = localTracksToAdd.size,
+                                    currentSongLabel = track.name
+                                )
+                            )
+                        )
+                    }
+
+                    val dedupKey = normalizeDownloadKey(track.name, track.artist)
+                    val existingLocal = existingDownloadedByKey[dedupKey]
+                    if (existingLocal != null) {
+                        val localTrack = PlaylistTrack.fromDownloadedItem(existingLocal).let { lt ->
+                            if (lt.picUrl.isBlank() && track.picUrl.isNotBlank()) lt.copy(picUrl = track.picUrl) else lt
+                        }
+                        localTracksToAdd.add(localTrack)
+                        reusedLocalCount++
+                    } else {
+                        if (newlyDownloadedCount > 0) {
+                            delay(250L)
+                        }
+                        val resolved = resolveTrackForDownload(track, currentImport.preferLossless)
+                        if (resolved != null) {
+                            val song = resolved.song
+                            val downloadedItem = downloader.downloadMusicAndAwait(
+                                url = resolved.url,
+                                songName = song.name.ifBlank { track.name },
+                                artist = song.artist.ifBlank { track.artist },
+                                albumName = song.albumName.ifBlank { track.albumName },
+                                picUrl = song.picUrl.ifBlank { track.picUrl },
+                                displayTitle = song.displayFileName,
+                                extension = resolved.extension,
+                                qualityBadge = resolved.qualityBadge
+                            )
+                            if (downloadedItem != null) {
+                                existingDownloadedByKey[dedupKey] = downloadedItem
+                                localTracksToAdd.add(PlaylistTrack.fromDownloadedItem(downloadedItem))
+                                newlyDownloadedCount++
+                            } else {
+                                failedDownloadLabels.add("${track.name}${if (track.artist.isNotBlank()) " - ${track.artist}" else ""}（下载失败）")
+                            }
+                        } else {
+                            failedDownloadLabels.add("${track.name}${if (track.artist.isNotBlank()) " - ${track.artist}" else ""}（无可用下载地址）")
+                        }
+                    }
+
+                    _uiState.update { state ->
+                        state.copy(
+                            playlistImport = state.playlistImport.copy(
+                                progress = PlaylistImportProgress(
+                                    stage = "正在下载到本地",
+                                    processed = idx + 1,
+                                    total = totalMatched,
+                                    matched = localTracksToAdd.size,
+                                    currentSongLabel = track.name
+                                )
+                            )
+                        )
+                    }
+                }
+
+                if (localTracksToAdd.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            playlistImport = it.playlistImport.copy(
+                                isImporting = false,
+                                progress = null,
+                                errorMessage = "已匹配 $totalMatched 首歌曲，但均未能下载到本地，未生成歌单"
                             )
                         )
                     }
@@ -366,10 +470,14 @@ class MusicViewModel : ViewModel() {
                     playlistRepository.createPlaylist(chosenName)
                 }
 
-                val added = playlistRepository.addTracksToPlaylist(finalPlaylist.id, result.matchedTracks)
+                val added = playlistRepository.addTracksToPlaylist(finalPlaylist.id, localTracksToAdd)
+                refreshDownloads(showLoading = false)
+                scanLocalMusic()
+
+                val allFailedOrUnmatched = result.unmatchedLabels + failedDownloadLabels
                 _uiState.update { state ->
                     state.copy(
-                        toastMessage = "已导入 $added 首歌曲到「${finalPlaylist.name}」",
+                        toastMessage = "已下载并导入 $added 首本地歌曲到「${finalPlaylist.name}」",
                         playlistImport = state.playlistImport.copy(
                             isImporting = false,
                             progress = null,
@@ -379,8 +487,10 @@ class MusicViewModel : ViewModel() {
                                 playlistName = finalPlaylist.name,
                                 sourceLabel = result.sourceLabel,
                                 addedCount = added,
-                                matchedCount = result.matchedTracks.size,
-                                unmatchedLabels = result.unmatchedLabels
+                                matchedCount = totalMatched,
+                                downloadedCount = newlyDownloadedCount,
+                                reusedLocalCount = reusedLocalCount,
+                                unmatchedLabels = allFailedOrUnmatched
                             )
                         )
                     )

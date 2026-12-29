@@ -12,6 +12,7 @@ import com.zhhach.mediaplus.feature.movie.model.LibvioResourceEntry
 import com.zhhach.mediaplus.feature.movie.model.MagnetItem
 import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieCategory
+import com.zhhach.mediaplus.feature.movie.model.OnlineMovieFavorite
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieItem
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieSource
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieWatchRecord
@@ -32,9 +33,16 @@ enum class MovieSubTab(val label: String) {
     TASKS("下载/缓存")
 }
 
+enum class OnlineMovieSection(val label: String) {
+    BROWSE("片库"),
+    FAVORITES("收藏"),
+    HISTORY("播放记录")
+}
+
 data class MovieUiState(
     val activeTab: MovieSubTab = MovieSubTab.ONLINE,
     // Online M3U8 streaming state
+    val onlineSection: OnlineMovieSection = OnlineMovieSection.BROWSE,
     val onlineSources: List<OnlineMovieSource> = emptyList(),
     val activeOnlineSource: OnlineMovieSource? = null,
     val onlineCategories: List<OnlineMovieCategory> = listOf(OnlineMovieCategory.LATEST),
@@ -52,6 +60,8 @@ data class MovieUiState(
     val isOnlineDetailLoading: Boolean = false,
     val onlineDetailError: String? = null,
     val onlineWatchRecord: OnlineMovieWatchRecord? = null,
+    val onlineWatchHistory: List<OnlineMovieWatchRecord> = emptyList(),
+    val onlineFavorites: List<OnlineMovieFavorite> = emptyList(),
     // Magnet search state
     val query: String = "",
     val selectedSource: MagnetSourceId = MagnetSourceId.ALL,
@@ -95,6 +105,8 @@ class MovieViewModel : ViewModel() {
         MovieUiState(
             onlineSources = onlineMovieRepo.getSources(),
             activeOnlineSource = onlineMovieRepo.getSelectedSource(),
+            onlineWatchHistory = onlineMovieRepo.watchHistory.value,
+            onlineFavorites = onlineMovieRepo.favorites.value,
             libvioBaseUrl = libvioRepo.getBaseUrl(),
             allowAdultSources = searchRepo.isAllowAdultSources()
         )
@@ -134,7 +146,50 @@ class MovieViewModel : ViewModel() {
     }
 
     init {
+        viewModelScope.launch {
+            onlineMovieRepo.watchHistory.collect { history ->
+                _uiState.update { it.copy(onlineWatchHistory = history) }
+            }
+        }
+        viewModelScope.launch {
+            onlineMovieRepo.favorites.collect { favs ->
+                _uiState.update { it.copy(onlineFavorites = favs) }
+            }
+        }
         loadOnlineSourceData()
+    }
+
+    fun selectOnlineSection(section: OnlineMovieSection) {
+        _uiState.update { it.copy(onlineSection = section) }
+    }
+
+    fun toggleOnlineFavorite(item: OnlineMovieItem) {
+        val added = onlineMovieRepo.toggleFavorite(item)
+        _uiState.update {
+            it.copy(toastMessage = if (added) "已收藏「${item.title}」" else "已取消收藏「${item.title}」")
+        }
+    }
+
+    fun removeOnlineFavorite(uniqueKey: String) {
+        onlineMovieRepo.removeFavorite(uniqueKey)
+        _uiState.update { it.copy(toastMessage = "已移出收藏") }
+    }
+
+    fun removeOnlineWatchRecord(uniqueKey: String) {
+        onlineMovieRepo.removeWatchRecord(uniqueKey)
+    }
+
+    fun clearOnlineWatchHistory() {
+        onlineMovieRepo.clearWatchHistory()
+        _uiState.update { it.copy(toastMessage = "已清空播放记录") }
+    }
+
+    fun openOnlineWatchRecord(record: OnlineMovieWatchRecord) {
+        openOnlineMovieDetail(record.toOnlineMovieItem())
+    }
+
+    fun openOnlineFavorite(fav: OnlineMovieFavorite) {
+        openOnlineMovieDetail(fav.toOnlineMovieItem())
     }
 
     fun selectTab(tab: MovieSubTab) {
@@ -504,8 +559,13 @@ class MovieViewModel : ViewModel() {
         val record = OnlineMovieWatchRecord(
             uniqueKey = item.uniqueKey,
             sourceId = item.sourceId,
+            sourceName = item.sourceName,
             vodId = item.id,
             title = item.title,
+            coverUrl = item.coverUrl,
+            remarks = item.remarks,
+            typeName = item.typeName,
+            year = item.year,
             episodeName = episodeName,
             lineIndex = lineIndex,
             episodeIndex = episodeIndex

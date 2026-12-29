@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -65,6 +66,7 @@ import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.MediaPlusApp
 import com.zhhach.mediaplus.core.player.AudioPlayMode
 import com.zhhach.mediaplus.core.player.AudioPlaybackState
+import com.zhhach.mediaplus.feature.music.data.LocalAudioCoverRequest
 import com.zhhach.mediaplus.core.util.FormatUtil
 
 fun AudioPlayMode.icon(): ImageVector = when (this) {
@@ -108,6 +110,8 @@ fun MiniAudioPlayerBar(
             ) {
                 TrackArtwork(
                     picUrl = song.picUrl,
+                    localAudioUri = state.currentTrack?.uri?.ifBlank { state.streamUrl } ?: state.streamUrl,
+                    isLocal = state.currentTrack?.isLocal == true || song.platform == "local",
                     contentDescription = song.name,
                     sizeDp = 42
                 )
@@ -255,31 +259,36 @@ fun MiniAudioPlayerBar(
 @Composable
 private fun TrackArtwork(
     picUrl: String,
+    localAudioUri: String = "",
+    isLocal: Boolean = false,
     contentDescription: String,
     sizeDp: Int
 ) {
-    if (picUrl.isNotBlank()) {
-        AsyncImage(
-            model = picUrl,
+    val coverModel: Any? = when {
+        isLocal && localAudioUri.isNotBlank() ->
+            LocalAudioCoverRequest(audioUri = localAudioUri, fallbackUrl = picUrl)
+        picUrl.isNotBlank() -> picUrl
+        else -> null
+    }
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.MusicNote,
             contentDescription = contentDescription,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(sizeDp.dp)
-                .clip(RoundedCornerShape(10.dp))
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size((sizeDp * 0.52f).dp)
         )
-    } else {
-        Box(
-            modifier = Modifier
-                .size(sizeDp.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
+        if (coverModel != null) {
+            AsyncImage(
+                model = coverModel,
                 contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size((sizeDp * 0.52f).dp)
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
         }
     }
@@ -320,6 +329,8 @@ private fun FullAudioPlayerContent(
         ) {
             TrackArtwork(
                 picUrl = song.picUrl,
+                localAudioUri = state.currentTrack?.uri?.ifBlank { state.streamUrl } ?: state.streamUrl,
+                isLocal = state.currentTrack?.isLocal == true || song.platform == "local",
                 contentDescription = song.name,
                 sizeDp = 72
             )

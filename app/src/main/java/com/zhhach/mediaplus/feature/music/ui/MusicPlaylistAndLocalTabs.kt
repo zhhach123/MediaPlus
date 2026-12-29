@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.core.player.AudioPlayMode
 import com.zhhach.mediaplus.core.util.FormatUtil
+import com.zhhach.mediaplus.feature.music.data.LocalAudioCoverRequest
 import com.zhhach.mediaplus.feature.music.model.MusicPlaylist
 import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
 import com.zhhach.mediaplus.ui.theme.tvFocusableCard
@@ -193,28 +194,34 @@ internal fun MusicPlaylistsTab(
                                     .padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val firstPic = playlist.tracks.firstOrNull { it.picUrl.isNotBlank() }?.picUrl.orEmpty()
-                                if (firstPic.isNotBlank()) {
-                                    AsyncImage(
-                                        model = firstPic,
-                                        contentDescription = playlist.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(52.dp)
-                                            .clip(RoundedCornerShape(12.dp))
+                                val coverTrack = playlist.tracks.firstOrNull {
+                                    it.picUrl.isNotBlank() || (it.isLocal && it.uri.isNotBlank())
+                                }
+                                val coverModel: Any? = when {
+                                    coverTrack == null -> null
+                                    coverTrack.isLocal && coverTrack.uri.isNotBlank() ->
+                                        LocalAudioCoverRequest(audioUri = coverTrack.uri, fallbackUrl = coverTrack.picUrl)
+                                    coverTrack.picUrl.isNotBlank() -> coverTrack.picUrl
+                                    else -> null
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(52.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(MaterialTheme.colorScheme.primaryContainer),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    if (coverModel != null) {
+                                        AsyncImage(
+                                            model = coverModel,
+                                            contentDescription = playlist.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
                                 }
@@ -754,27 +761,30 @@ private fun PlaylistTrackRow(
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (track.picUrl.isNotBlank()) {
-                AsyncImage(
-                    model = track.picUrl,
-                    contentDescription = track.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
+            val coverModel: Any? = when {
+                track.isLocal && track.uri.isNotBlank() ->
+                    LocalAudioCoverRequest(audioUri = track.uri, fallbackUrl = track.picUrl)
+                track.picUrl.isNotBlank() -> track.picUrl
+                else -> null
+            }
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
                 )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MusicNote,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                if (coverModel != null) {
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = track.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
             }

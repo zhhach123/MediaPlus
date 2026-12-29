@@ -90,6 +90,7 @@ import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.core.download.DownloadedMusicItem
 import com.zhhach.mediaplus.core.download.MusicDownloadStatus
 import com.zhhach.mediaplus.core.util.FormatUtil
+import com.zhhach.mediaplus.feature.music.data.LocalAudioCoverRequest
 import com.zhhach.mediaplus.feature.music.model.MusicPlatform
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
@@ -587,10 +588,10 @@ fun MusicScreen(
             onTargetPlaylistChange = viewModel::updatePlaylistImportTarget,
             onCustomNameChange = viewModel::updatePlaylistImportName,
             onPlatformChange = viewModel::updatePlaylistImportPlatform,
+            onPreferLosslessChange = viewModel::updatePlaylistImportPreferLossless,
             onStartImport = viewModel::startPlaylistImport,
             onCancelImport = viewModel::cancelPlaylistImport,
             onOpenPlaylist = viewModel::openImportedPlaylist,
-            onDownloadAll = viewModel::downloadImportedPlaylist,
             onDismiss = viewModel::dismissPlaylistImport
         )
     }
@@ -885,27 +886,30 @@ private fun MusicDownloadsTab(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    if (rec.picUrl.isNotBlank()) {
-                                        AsyncImage(
-                                            model = rec.picUrl,
-                                            contentDescription = rec.songName,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(50.dp)
-                                                .clip(RoundedCornerShape(10.dp))
+                                    val coverModel: Any? = when {
+                                        item.playableUri.isNotBlank() ->
+                                            LocalAudioCoverRequest(audioUri = item.playableUri, fallbackUrl = rec.picUrl)
+                                        rec.picUrl.isNotBlank() -> rec.picUrl
+                                        else -> null
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(50.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MusicNote,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
                                         )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(50.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(MaterialTheme.colorScheme.primaryContainer),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.MusicNote,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        if (coverModel != null) {
+                                            AsyncImage(
+                                                model = coverModel,
+                                                contentDescription = rec.songName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
                                             )
                                         }
                                     }

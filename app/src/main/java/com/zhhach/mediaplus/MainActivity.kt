@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -20,11 +21,13 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,10 +36,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zhhach.mediaplus.core.update.AppUpdateHost
@@ -90,12 +95,19 @@ private fun MediaPlusRoot() {
     val catalogViewModel: CatalogViewModel = viewModel()
     val updateManager = remember { MediaPlusApp.getInstance().pgyerUpdateManager }
     val analytics = remember { MediaPlusApp.getInstance().umamiAnalytics }
+    val isTvEdition = BuildConfig.IS_TV_EDITION
+    val visibleModules = remember(isTvEdition) {
+        if (isTvEdition) listOf(MediaModule.MOVIE, MediaModule.ANIME) else MediaModule.entries
+    }
+    if (isTvEdition && activeModule !in visibleModules) {
+        activeModule = MediaModule.MOVIE
+    }
     val isTv = LocalIsTv.current
     val density = LocalDensity.current
     val containerSize = LocalWindowInfo.current.containerSize
     val containerWidthDp = with(density) { containerSize.width.toDp() }
     val containerHeightDp = with(density) { containerSize.height.toDp() }
-    val useSideRail = isTv || (containerWidthDp >= 720.dp && containerWidthDp > containerHeightDp)
+    val useSideRail = isTvEdition || isTv || (containerWidthDp >= 720.dp && containerWidthDp > containerHeightDp)
 
     LaunchedEffect(Unit) {
         analytics.trackAppLaunch()
@@ -171,10 +183,43 @@ private fun MediaPlusRoot() {
                 NavigationRail(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .focusGroup()
+                        .focusGroup(),
+                    header = if (isTvEdition) {
+                        {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(top = 12.dp, bottom = 6.dp, start = 4.dp, end = 4.dp)
+                            ) {
+                                Text(
+                                    text = when (activeModule) {
+                                        MediaModule.MOVIE -> "在线影视"
+                                        MediaModule.ANIME -> "在线动漫"
+                                        MediaModule.MUSIC -> "音乐"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "TV",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else null
                 ) {
                     Spacer(modifier = Modifier.weight(1f))
-                    MediaModule.entries.forEach { module ->
+                    visibleModules.forEach { module ->
                         NavigationRailItem(
                             selected = activeModule == module,
                             onClick = { activeModule = module },
@@ -222,7 +267,9 @@ private fun MediaPlusRoot() {
                             onOpenSettings = { showSettings = true }
                         )
                     }
-                    MiniAudioPlayerBar()
+                    if (!isTvEdition) {
+                        MiniAudioPlayerBar()
+                    }
                 }
             }
         }

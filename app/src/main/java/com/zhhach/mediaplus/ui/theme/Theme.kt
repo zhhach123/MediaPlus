@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import com.zhhach.mediaplus.BuildConfig
 
 private val DarkColorScheme = darkColorScheme(
     primary = IndigoPrimaryDark,
@@ -32,7 +33,7 @@ fun MediaPlusTheme(
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    val isTv = remember(context) { isTelevisionDevice(context) }
+    val isTv = remember(context) { BuildConfig.IS_TV_EDITION || isTelevisionDevice(context) }
 
     val colorScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {

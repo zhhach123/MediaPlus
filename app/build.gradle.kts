@@ -41,6 +41,19 @@ android {
         }
     }
 
+    flavorDimensions += "edition"
+    productFlavors {
+        create("phone") {
+            dimension = "edition"
+            buildConfigField("boolean", "IS_TV_EDITION", "false")
+        }
+        create("tv") {
+            dimension = "edition"
+            applicationIdSuffix = ".tv"
+            buildConfigField("boolean", "IS_TV_EDITION", "true")
+        }
+    }
+
     val releaseStoreFilePath = secretValue("signing.storeFile", "SIGNING_STORE_FILE")
     val hasCustomReleaseKeystore = releaseStoreFilePath.isNotBlank() && file(releaseStoreFilePath).exists()
 

@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -13,9 +14,11 @@ import android.provider.MediaStore
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import com.zhhach.mediaplus.core.network.HttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -102,6 +105,7 @@ class AppDownloadManager(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSafDownloads = ConcurrentHashMap<String, ActiveSafDownload>()
+    private val recordsLock = Any()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -287,6 +291,275 @@ class AppDownloadManager(private val appContext: Context) {
         current.add(0, record)
         saveMusicRecords(current)
         return downloadId
+    }
+
+    /**
+     * Synchronously downloads a music track to local storage (SAF custom folder or public storage)
+     * and returns the completed [DownloadedMusicItem] with a valid local playable URI, or null on failure.
+     * Used by batch playlist import so local playlists only contain already-downloaded local files.
+     */
+    suspend fun downloadMusicAndAwait(
+        url: String,
+        songName: String,
+        artist: String,
+        albumName: String,
+        picUrl: String,
+        displayTitle: String,
+        extension: String,
+        qualityBadge: String,
+        referer: String? = null
+    ): DownloadedMusicItem? = withContext(Dispatchers.IO) {
+        val cleanExt = extension.trimStart('.').lowercase().ifBlank { "mp3" }
+        val safeName = "${sanitizeFileName(displayTitle)}.$cleanExt"
+        val mimeType = guessAudioMimeType(cleanExt)
+        val cleanSongName = songName.ifBlank { displayTitle }
+        val cleanQuality = qualityBadge.ifBlank { cleanExt.uppercase() }
+        val customTreeUri = getCustomFolderUri()
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", HttpClient.DEFAULT_USER_AGENT)
+        if (!referer.isNullOrBlank()) {
+            reqBuilder.header("Referer", referer)
+        }
+
+        if (customTreeUri != null) {
+            var createdDocUri: Uri? = null
+            return@withContext try {
+                val treeDocId = DocumentsContract.getTreeDocumentId(customTreeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(customTreeUri, treeDocId)
+                findChildDocumentUri(customTreeUri, safeName)?.let { oldUri ->
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, oldUri) }
+                }
+                val docUri = DocumentsContract.createDocument(
+                    appContext.contentResolver,
+                    parentDocUri,
+                    mimeType,
+                    safeName
+                ) ?: return@withContext null
+                createdDocUri = docUri
+
+                var copied = 0L
+                HttpClient.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val body = resp.body
+                    appContext.contentResolver.openOutputStream(docUri, "w")?.use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(16 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                copied += read
+                            }
+                            out.flush()
+                        }
+                    } ?: throw IOException("无法写入目标文件流")
+                }
+
+                if (copied <= 0L) throw IOException("下载内容为空")
+                val docUriStr = docUri.toString()
+                val record = DownloadedMusicRecord(
+                    id = "saf_${System.currentTimeMillis()}_${safeName.hashCode().toUInt().toString(16)}",
+                    downloadId = -1L,
+                    songName = cleanSongName,
+                    artist = artist,
+                    albumName = albumName,
+                    picUrl = picUrl,
+                    fileName = safeName,
+                    qualityBadge = cleanQuality,
+                    extension = cleanExt,
+                    displayPath = formatTreeUriDisplayPath(customTreeUri),
+                    localUri = docUriStr,
+                    fileSizeBytes = copied,
+                    downloadedAt = System.currentTimeMillis()
+                )
+                upsertMusicRecord(record)
+                DownloadedMusicItem(
+                    record = record,
+                    status = MusicDownloadStatus.COMPLETED,
+                    progress = 1f,
+                    downloadedBytes = copied,
+                    totalBytes = copied,
+                    playableUri = docUriStr
+                )
+            } catch (ce: CancellationException) {
+                createdDocUri?.let { uri ->
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+                }
+                throw ce
+            } catch (_: Exception) {
+                createdDocUri?.let { uri ->
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, uri) }
+                }
+                null
+            }
+        }
+
+        val root = getMusicRoot()
+        val subDir = getMusicSubDir()
+        val displayPath = getMusicDownloadDisplayPath()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var insertedUri: Uri? = null
+            return@withContext try {
+                val collection = if (root == PublicDownloadRoot.MUSIC) {
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                }
+                val relPath = "${root.envDir}/$subDir"
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    if (root == PublicDownloadRoot.MUSIC) {
+                        put(MediaStore.Audio.Media.TITLE, cleanSongName)
+                        if (artist.isNotBlank()) put(MediaStore.Audio.Media.ARTIST, artist)
+                        if (albumName.isNotBlank()) put(MediaStore.Audio.Media.ALBUM, albumName)
+                    }
+                }
+                val uri = appContext.contentResolver.insert(collection, values) ?: return@withContext null
+                insertedUri = uri
+
+                var copied = 0L
+                HttpClient.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val body = resp.body
+                    appContext.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(16 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                copied += read
+                            }
+                            out.flush()
+                        }
+                    } ?: throw IOException("无法写入目标文件流")
+                }
+
+                if (copied <= 0L) throw IOException("下载内容为空")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                appContext.contentResolver.update(uri, doneValues, null, null)
+
+                val uriStr = uri.toString()
+                val record = DownloadedMusicRecord(
+                    id = "local_${System.currentTimeMillis()}_${safeName.hashCode().toUInt().toString(16)}",
+                    downloadId = -1L,
+                    songName = cleanSongName,
+                    artist = artist,
+                    albumName = albumName,
+                    picUrl = picUrl,
+                    fileName = safeName,
+                    qualityBadge = cleanQuality,
+                    extension = cleanExt,
+                    displayPath = displayPath,
+                    localUri = uriStr,
+                    fileSizeBytes = copied,
+                    downloadedAt = System.currentTimeMillis()
+                )
+                upsertMusicRecord(record)
+                DownloadedMusicItem(
+                    record = record,
+                    status = MusicDownloadStatus.COMPLETED,
+                    progress = 1f,
+                    downloadedBytes = copied,
+                    totalBytes = copied,
+                    playableUri = uriStr
+                )
+            } catch (ce: CancellationException) {
+                insertedUri?.let { uri ->
+                    runCatching { appContext.contentResolver.delete(uri, null, null) }
+                }
+                throw ce
+            } catch (_: Exception) {
+                insertedUri?.let { uri ->
+                    runCatching { appContext.contentResolver.delete(uri, null, null) }
+                }
+                null
+            }
+        } else {
+            var targetFile: File? = null
+            return@withContext try {
+                @Suppress("DEPRECATION")
+                val baseDir = Environment.getExternalStoragePublicDirectory(root.envDir)
+                val dir = File(baseDir, subDir)
+                if (!dir.exists()) dir.mkdirs()
+                val file = File(dir, safeName)
+                targetFile = file
+
+                var copied = 0L
+                HttpClient.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val body = resp.body
+                    file.outputStream().use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(16 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                copied += read
+                            }
+                            out.flush()
+                        }
+                    }
+                }
+                if (copied <= 0L) throw IOException("下载内容为空")
+                runCatching {
+                    MediaScannerConnection.scanFile(appContext, arrayOf(file.absolutePath), arrayOf(mimeType), null)
+                }
+                val fileUriStr = Uri.fromFile(file).toString()
+                val record = DownloadedMusicRecord(
+                    id = "local_${System.currentTimeMillis()}_${safeName.hashCode().toUInt().toString(16)}",
+                    downloadId = -1L,
+                    songName = cleanSongName,
+                    artist = artist,
+                    albumName = albumName,
+                    picUrl = picUrl,
+                    fileName = safeName,
+                    qualityBadge = cleanQuality,
+                    extension = cleanExt,
+                    displayPath = displayPath,
+                    localUri = fileUriStr,
+                    fileSizeBytes = copied,
+                    downloadedAt = System.currentTimeMillis()
+                )
+                upsertMusicRecord(record)
+                DownloadedMusicItem(
+                    record = record,
+                    status = MusicDownloadStatus.COMPLETED,
+                    progress = 1f,
+                    downloadedBytes = copied,
+                    totalBytes = copied,
+                    playableUri = fileUriStr
+                )
+            } catch (ce: CancellationException) {
+                targetFile?.let { runCatching { it.delete() } }
+                throw ce
+            } catch (_: Exception) {
+                targetFile?.let { runCatching { it.delete() } }
+                null
+            }
+        }
+    }
+
+    private fun upsertMusicRecord(record: DownloadedMusicRecord) {
+        synchronized(recordsLock) {
+            val current = loadMusicRecords()
+                .filterNot { it.fileName.equals(record.fileName, ignoreCase = true) }
+                .toMutableList()
+            current.add(0, record)
+            saveMusicRecords(current)
+        }
     }
 
     private fun startSafAudioDownload(
