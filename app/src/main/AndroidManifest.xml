@@ -27,6 +27,15 @@
         android:name="android.hardware.wifi"
         android:required="false" />
 
+    <queries>
+        <package android:name="com.xunlei.downloadprovider" />
+        <package android:name="com.xunlei.browser" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="magnet" />
+        </intent>
+    </queries>
+
     <application
         android:name=".MediaPlusApp"
         android:allowBackup="true"

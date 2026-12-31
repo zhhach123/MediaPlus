@@ -7,14 +7,18 @@ import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import com.zhhach.mediaplus.core.analytics.UmamiAnalytics
 import com.zhhach.mediaplus.core.cast.DlnaCastManager
+import com.zhhach.mediaplus.core.cloud.P115CloudManager
 import com.zhhach.mediaplus.core.download.AppDownloadManager
 import com.zhhach.mediaplus.core.download.VideoCacheDownloadManager
 import com.zhhach.mediaplus.core.network.HttpClient
 import com.zhhach.mediaplus.core.player.AudioPlayerManager
+import com.zhhach.mediaplus.core.storage.AndroidKeyValueStore
 import com.zhhach.mediaplus.core.torrent.TorrentEngine
 import com.zhhach.mediaplus.core.update.PgyerUpdateManager
+import com.zhhach.mediaplus.core.util.WebViewSniffer
 import com.zhhach.mediaplus.feature.anime.data.AnimeRepository
 import com.zhhach.mediaplus.feature.catalog.data.CatalogRepository
+import com.zhhach.mediaplus.feature.movie.data.DoubanWatchlistRepository
 import com.zhhach.mediaplus.feature.movie.data.LibvioRepository
 import com.zhhach.mediaplus.feature.movie.data.MagnetSearchRepository
 import com.zhhach.mediaplus.feature.movie.data.OnlineMovieRepository
@@ -25,13 +29,30 @@ import com.zhhach.mediaplus.feature.music.data.MusicRepository
 
 class MediaPlusApp : Application(), SingletonImageLoader.Factory {
 
-    val musicRepository: MusicRepository by lazy { MusicRepository(this) }
+    val musicRepository: MusicRepository by lazy {
+        MusicRepository(AndroidKeyValueStore(this, MusicRepository.PREFS_NAME))
+    }
     val musicPlaylistRepository: MusicPlaylistRepository by lazy { MusicPlaylistRepository(this) }
-    val animeRepository: AnimeRepository by lazy { AnimeRepository(this) }
+    val animeRepository: AnimeRepository by lazy {
+        AnimeRepository(
+            prefs = AndroidKeyValueStore(this, AnimeRepository.PREF_NAME),
+            sniffer = WebViewSniffer(this)
+        )
+    }
     val catalogRepository: CatalogRepository by lazy { CatalogRepository(this) }
-    val magnetSearchRepository: MagnetSearchRepository by lazy { MagnetSearchRepository(this) }
+    val magnetSearchRepository: MagnetSearchRepository by lazy {
+        MagnetSearchRepository(AndroidKeyValueStore(this, MagnetSearchRepository.PREFS_NAME))
+    }
+    val doubanWatchlistRepository: DoubanWatchlistRepository by lazy {
+        DoubanWatchlistRepository(AndroidKeyValueStore(this, DoubanWatchlistRepository.PREFS_NAME))
+    }
+    val p115CloudManager: P115CloudManager by lazy {
+        P115CloudManager(AndroidKeyValueStore(this, P115CloudManager.PREFS_NAME))
+    }
     val libvioRepository: LibvioRepository by lazy { LibvioRepository(this) }
-    val onlineMovieRepository: OnlineMovieRepository by lazy { OnlineMovieRepository(this) }
+    val onlineMovieRepository: OnlineMovieRepository by lazy {
+        OnlineMovieRepository(AndroidKeyValueStore(this, OnlineMovieRepository.PREFS_NAME))
+    }
     val audioPlayerManager: AudioPlayerManager by lazy { AudioPlayerManager(this) }
     val dlnaCastManager: DlnaCastManager by lazy { DlnaCastManager(this) }
     val torrentEngine: TorrentEngine by lazy { TorrentEngine(this) }

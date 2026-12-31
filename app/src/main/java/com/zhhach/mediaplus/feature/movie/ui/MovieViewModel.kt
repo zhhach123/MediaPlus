@@ -3,13 +3,19 @@ package com.zhhach.mediaplus.feature.movie.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.zhhach.mediaplus.MediaPlusApp
+import com.zhhach.mediaplus.core.cloud.P115AccountState
+import com.zhhach.mediaplus.core.cloud.P115CloudManager
 import com.zhhach.mediaplus.core.download.VideoCacheTask
+import com.zhhach.mediaplus.feature.movie.data.DoubanWatchItem
+import com.zhhach.mediaplus.feature.movie.data.DoubanWatchStatus
+import com.zhhach.mediaplus.feature.movie.data.DoubanWatchlistCache
 import com.zhhach.mediaplus.feature.movie.model.LibvioCategory
 import com.zhhach.mediaplus.feature.movie.model.LibvioDetail
 import com.zhhach.mediaplus.feature.movie.model.LibvioItem
 import com.zhhach.mediaplus.feature.movie.model.LibvioResolvedCloudLink
 import com.zhhach.mediaplus.feature.movie.model.LibvioResourceEntry
 import com.zhhach.mediaplus.feature.movie.model.MagnetItem
+import com.zhhach.mediaplus.feature.movie.model.MagnetSortMode
 import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieCategory
 import com.zhhach.mediaplus.feature.movie.model.OnlineMovieFavorite
@@ -65,11 +71,20 @@ data class MovieUiState(
     // Magnet search state
     val query: String = "",
     val selectedSource: MagnetSourceId = MagnetSourceId.ALL,
+    val magnetSortMode: MagnetSortMode = MagnetSortMode.SMART,
     val allowAdultSources: Boolean = true,
     val results: List<MagnetItem> = emptyList(),
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
     val bufferingHash: String? = null,
+    // 115 Cloud offline state
+    val submitting115Hash: String? = null,
+    val require115LoginPrompt: Boolean = false,
+    // Douban watchlist state
+    val doubanCache: DoubanWatchlistCache = DoubanWatchlistCache(),
+    val isDoubanLoading: Boolean = false,
+    val doubanProgressText: String = "",
+    val doubanError: String? = null,
     // LIBVIO cloud drive state
     val libvioBaseUrl: String = "",
     val libvioCategory: LibvioCategory = LibvioCategory.HOME,
@@ -95,11 +110,14 @@ class MovieViewModel : ViewModel() {
     private val app = MediaPlusApp.getInstance()
     private val onlineMovieRepo = app.onlineMovieRepository
     private val searchRepo = app.magnetSearchRepository
+    private val doubanRepo = app.doubanWatchlistRepository
+    private val p115Manager = app.p115CloudManager
     private val libvioRepo = app.libvioRepository
     private val torrentEngine = app.torrentEngine
     private val videoCacheManager = app.videoCacheDownloadManager
 
     private var onlineLoadJob: Job? = null
+    private var pending115Item: MagnetItem? = null
 
     private val _uiState = MutableStateFlow(
         MovieUiState(
@@ -108,13 +126,17 @@ class MovieViewModel : ViewModel() {
             onlineWatchHistory = onlineMovieRepo.watchHistory.value,
             onlineFavorites = onlineMovieRepo.favorites.value,
             libvioBaseUrl = libvioRepo.getBaseUrl(),
-            allowAdultSources = searchRepo.isAllowAdultSources()
+            allowAdultSources = searchRepo.isAllowAdultSources(),
+            doubanCache = doubanRepo.loadCache()
         )
     )
     val uiState: StateFlow<MovieUiState> = _uiState.asStateFlow()
 
     val torrentTasks: StateFlow<List<TorrentTask>> = torrentEngine.tasks
     val videoCacheTasks: StateFlow<List<VideoCacheTask>> = videoCacheManager.tasks
+    val p115AccountState: StateFlow<P115AccountState> = p115Manager.accountState
+
+    fun getP115Manager(): P115CloudManager = p115Manager
 
     fun getVideoCacheDisplayPath(): String = videoCacheManager.getDisplayPath()
 
@@ -854,12 +876,13 @@ class MovieViewModel : ViewModel() {
         viewModelScope.launch {
             runCatching { searchRepo.search(keyword, source, allowAdult) }
                 .onSuccess { list ->
+                    val sorted = sortMagnetResults(list, _uiState.value.magnetSortMode)
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            results = list,
-                            errorMessage = if (list.isEmpty()) {
-                                "未搜索到磁力资源，可尝试英文/日文片名或切换 Knaben / Nyaa / 蜜柑计划 / 动漫花园 / APIBay / ACG.RIP"
+                            results = sorted,
+                            errorMessage = if (sorted.isEmpty()) {
+                                "未搜索到磁力资源，可尝试英文/日文片名或切换 Cue 4K / Knaben / Nyaa / 蜜柑计划 / 动漫花园"
                             } else null
                         )
                     }
@@ -873,6 +896,154 @@ class MovieViewModel : ViewModel() {
                     }
                 }
         }
+    }
+
+    fun selectMagnetSortMode(mode: MagnetSortMode) {
+        _uiState.update { cur ->
+            cur.copy(
+                magnetSortMode = mode,
+                results = sortMagnetResults(cur.results, mode)
+            )
+        }
+    }
+
+    private fun sortMagnetResults(items: List<MagnetItem>, mode: MagnetSortMode): List<MagnetItem> {
+        return when (mode) {
+            MagnetSortMode.SMART -> items.sortedWith(
+                compareByDescending<MagnetItem> { it.qualityScore }
+                    .thenByDescending { it.seeders }
+            )
+            MagnetSortMode.QUALITY_4K -> items.sortedWith(
+                compareByDescending<MagnetItem> { if ("4K" in it.qualityTags) 1 else 0 }
+                    .thenByDescending { it.qualityScore }
+                    .thenByDescending { it.sizeBytes }
+            )
+            MagnetSortMode.SEEDERS -> items.sortedWith(
+                compareByDescending<MagnetItem> { it.seeders }
+                    .thenByDescending { it.qualityScore }
+            )
+        }
+    }
+
+    // ==================== 115 网盘离线秒存 ====================
+
+    fun submitMagnetTo115(item: MagnetItem) {
+        if (!p115Manager.isLoggedIn()) {
+            pending115Item = item
+            _uiState.update {
+                it.copy(
+                    require115LoginPrompt = true,
+                    toastMessage = "请先扫码绑定 115 网盘账号"
+                )
+            }
+            return
+        }
+        val key = item.infoHash.ifBlank { item.title }
+        if (_uiState.value.submitting115Hash == key) return
+        _uiState.update { it.copy(submitting115Hash = key) }
+        viewModelScope.launch {
+            val res = p115Manager.submitMagnet(item.magnetUri)
+            _uiState.update { cur ->
+                cur.copy(
+                    submitting115Hash = if (cur.submitting115Hash == key) null else cur.submitting115Hash,
+                    require115LoginPrompt = if (res.authExpired) true else cur.require115LoginPrompt,
+                    toastMessage = res.message
+                )
+            }
+            if (res.authExpired) {
+                pending115Item = item
+            }
+        }
+    }
+
+    fun onP115LoginSucceeded() {
+        val pending = pending115Item
+        pending115Item = null
+        _uiState.update { it.copy(require115LoginPrompt = false) }
+        if (pending != null) {
+            submitMagnetTo115(pending)
+        }
+    }
+
+    fun consume115LoginPrompt() {
+        _uiState.update { it.copy(require115LoginPrompt = false) }
+    }
+
+    // ==================== 豆瓣片单同步 ====================
+
+    fun syncDoubanWatchlist(rawInput: String, statuses: List<DoubanWatchStatus>) {
+        if (_uiState.value.isDoubanLoading) return
+        _uiState.update {
+            it.copy(
+                isDoubanLoading = true,
+                doubanError = null,
+                doubanProgressText = "正在连接豆瓣..."
+            )
+        }
+        viewModelScope.launch {
+            runCatching {
+                doubanRepo.syncWatchlist(
+                    rawInput = rawInput,
+                    statuses = statuses,
+                    onProgress = { msg ->
+                        _uiState.update { it.copy(doubanProgressText = msg) }
+                    }
+                )
+            }.onSuccess { cache ->
+                _uiState.update {
+                    it.copy(
+                        isDoubanLoading = false,
+                        doubanProgressText = "",
+                        doubanCache = cache,
+                        doubanError = if (cache.items.isEmpty()) "未获取到公开影片，请确认该豆瓣片单有记录且已公开" else null,
+                        toastMessage = if (cache.items.isNotEmpty()) {
+                            "已同步豆瓣片单：${cache.items.size} 部影片"
+                        } else null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isDoubanLoading = false,
+                        doubanProgressText = "",
+                        doubanError = err.localizedMessage ?: "同步豆瓣片单失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDoubanWatchlist() {
+        doubanRepo.clearCache()
+        _uiState.update {
+            it.copy(
+                doubanCache = DoubanWatchlistCache(),
+                doubanError = null,
+                toastMessage = "已清空本地豆瓣片单"
+            )
+        }
+    }
+
+    fun searchOnlineFromDouban(item: DoubanWatchItem) {
+        _uiState.update {
+            it.copy(
+                activeTab = MovieSubTab.ONLINE,
+                onlineSection = OnlineMovieSection.BROWSE,
+                onlineSearchAllSources = true,
+                onlineQuery = item.title
+            )
+        }
+        searchOnlineMovies(item.title)
+    }
+
+    fun searchMagnetFromDouban(item: DoubanWatchItem) {
+        _uiState.update {
+            it.copy(
+                activeTab = MovieSubTab.SEARCH,
+                query = item.title
+            )
+        }
+        search(item.title)
     }
 
     fun startOnlineStream(magnetUri: String, title: String) {

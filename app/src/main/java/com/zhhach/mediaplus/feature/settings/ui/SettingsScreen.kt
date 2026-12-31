@@ -31,6 +31,8 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Feedback
@@ -57,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,6 +83,7 @@ import com.zhhach.mediaplus.core.torrent.TorrentStorageLocation
 import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.anime.model.AnimeSourceId
 import com.zhhach.mediaplus.feature.movie.data.LibvioRepository
+import com.zhhach.mediaplus.feature.movie.ui.P115CloudDialog
 import com.zhhach.mediaplus.feature.music.data.MusicRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -111,6 +115,8 @@ fun SettingsScreen(
     val libvioRepo = app.libvioRepository
     val animeRepo = app.animeRepository
     val musicRepo = app.musicRepository
+    val p115Manager = app.p115CloudManager
+    val p115Account by p115Manager.accountState.collectAsState()
     val updateManager = app.pgyerUpdateManager
     val analytics = app.umamiAnalytics
     val scope = rememberCoroutineScope()
@@ -191,6 +197,7 @@ fun SettingsScreen(
     var showMusicDomainDialog by remember { mutableStateOf(false) }
     var editingAnimeSource by remember { mutableStateOf<AnimeSourceId?>(null) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
+    var showP115Dialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier
@@ -318,6 +325,19 @@ fun SettingsScreen(
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
                 SettingsRowItem(
+                    icon = if (p115Account.isLoggedIn) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                    title = "115 网盘离线秒存",
+                    subtitle = if (p115Account.isLoggedIn) {
+                        val name = p115Account.userName.ifBlank { p115Account.userId }
+                        val remain = if (p115Account.spaceRemain.isNotBlank()) " · 剩余 ${p115Account.spaceRemain}" else ""
+                        "已绑定：$name$remain · 保存目录 ${p115Account.targetFolder}"
+                    } else {
+                        "未绑定；支持扫码登录 115，在磁力搜索页一键离线秒存（无需 CloudDrive2）"
+                    },
+                    onClick = { showP115Dialog = true }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+                SettingsRowItem(
                     icon = Icons.Rounded.Movie,
                     title = "LIBVIO 影视云盘域名",
                     subtitle = libvioDomain,
@@ -416,6 +436,15 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    // ==================== 弹窗：115 网盘绑定与目录 ====================
+    if (showP115Dialog) {
+        P115CloudDialog(
+            manager = p115Manager,
+            onDismiss = { showP115Dialog = false },
+            onLoginSuccess = { showP115Dialog = false }
+        )
     }
 
     // ==================== 弹窗：音乐下载路径 ====================

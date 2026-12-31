@@ -15,6 +15,7 @@ import com.zhhach.mediaplus.feature.music.model.MusicPlaylist
 import com.zhhach.mediaplus.feature.music.model.MusicQuality
 import com.zhhach.mediaplus.feature.music.model.MusicSong
 import com.zhhach.mediaplus.feature.music.model.PlaylistTrack
+import com.zhhach.mediaplus.feature.music.model.fromDownloadedItem
 import com.zhhach.mediaplus.feature.music.model.QuarkShareResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job

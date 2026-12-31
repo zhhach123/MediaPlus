@@ -19,16 +19,16 @@ import java.util.concurrent.TimeoutException
  * Headless WebView sniffer inspired by Animius's WebViewUtil.
  * Intercepts media stream URLs (.m3u8 / .mp4 / etc.) triggered by embedded player pages.
  */
-class WebViewSniffer(private val appContext: Context) {
+class WebViewSniffer(private val appContext: Context) : VideoStreamSniffer {
 
     private var webView: WebView? = null
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun sniffMediaUrl(
+    override suspend fun sniffMediaUrl(
         pageUrl: String,
-        regexPattern: String = "\\.mp4|\\.m3u8|video|playurl|hls",
-        timeoutMs: Long = 12_000L,
-        userAgent: String = HttpClient.DEFAULT_USER_AGENT
+        regexPattern: String,
+        timeoutMs: Long,
+        userAgent: String
     ): String = withContext(Dispatchers.Main) {
         destroy()
         val regex = regexPattern.toRegex(RegexOption.IGNORE_CASE)
@@ -86,7 +86,7 @@ class WebViewSniffer(private val appContext: Context) {
         }
     }
 
-    fun destroy() {
+    override fun destroy() {
         webView?.let { wv ->
             wv.stopLoading()
             wv.clearCache(true)

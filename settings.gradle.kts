@@ -23,5 +23,9 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "MediaPlus"
-include(":app")
+include(":shared")
+if (!providers.gradleProperty("desktopOnly").isPresent) {
+    include(":app")
+}
+include(":desktop")
  

@@ -90,7 +90,9 @@ class TorrentEngine(private val appContext: Context) {
     }
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val trackerListManager = TrackerListManager(appContext)
+    private val trackerListManager = TrackerListManager(
+        com.zhhach.mediaplus.core.storage.AndroidKeyValueStore(appContext, TrackerListManager.PREFS_NAME)
+    )
     private val sessionStateFile = File(appContext.filesDir, SESSION_STATE_FILE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startLock = Any()

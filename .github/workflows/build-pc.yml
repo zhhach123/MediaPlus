@@ -1,0 +1,134 @@
+name: Build MediaPlus PC (Windows EXE & macOS DMG)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'pc-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Windows EXE installer
+        run: ./gradlew :desktop:packageExe -PdesktopOnly=true
+
+      - name: Rename Windows EXE with arch
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem desktop/build/compose/binaries/main/exe/*.exe | Select-Object -First 1
+          Copy-Item $f.FullName "desktop/build/compose/binaries/main/exe/MediaPlus-Windows-x64.exe"
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaPlus-Windows-x64-exe
+          path: desktop/build/compose/binaries/main/exe/MediaPlus-Windows-x64.exe
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build macOS Apple Silicon DMG
+        run: |
+          chmod +x gradlew
+          ./gradlew :desktop:packageDmg -PdesktopOnly=true
+
+      - name: Rename macOS arm64 DMG
+        run: |
+          DMG=$(ls desktop/build/compose/binaries/main/dmg/*.dmg | head -n 1)
+          cp "$DMG" "desktop/build/compose/binaries/main/dmg/MediaPlus-macOS-AppleSilicon-arm64.dmg"
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaPlus-macOS-arm64-dmg
+          path: desktop/build/compose/binaries/main/dmg/MediaPlus-macOS-AppleSilicon-arm64.dmg
+
+  build-macos-x64:
+    runs-on: macos-15-intel
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build macOS Intel DMG
+        run: |
+          chmod +x gradlew
+          ./gradlew :desktop:packageDmg -PdesktopOnly=true
+
+      - name: Rename macOS x64 DMG
+        run: |
+          DMG=$(ls desktop/build/compose/binaries/main/dmg/*.dmg | head -n 1)
+          cp "$DMG" "desktop/build/compose/binaries/main/dmg/MediaPlus-macOS-Intel-x64.dmg"
+
+      - name: Upload macOS x64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaPlus-macOS-x64-dmg
+          path: desktop/build/compose/binaries/main/dmg/MediaPlus-macOS-Intel-x64.dmg
+
+  publish-release:
+    if: always() && startsWith(github.ref, 'refs/tags/pc-v')
+    needs: [build-windows, build-macos-arm64, build-macos-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List downloaded artifacts
+        run: ls -la artifacts || true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "MediaPlus PC ${{ github.ref_name }}"
+          body: |
+            MediaPlus PC 桌面端安装包（影视 / 动漫 / 音乐 / 磁力）：
+            - **macOS (Apple Silicon M1/M2/M3/M4)**: `MediaPlus-macOS-AppleSilicon-arm64.dmg`
+            - **macOS (Intel)**: `MediaPlus-macOS-Intel-x64.dmg`
+            - **Windows (x64)**: `MediaPlus-Windows-x64.exe`
+
+            > 提示：Windows 安装内置播放引擎需安装 **64 位版 VLC**；macOS 首次打开如提示“已损坏/无法验证开发者”，可执行 `xattr -cr /Applications/MediaPlus.app` 后正常打开。
+          files: |
+            artifacts/*.dmg
+            artifacts/*.exe
+          fail_on_unmatched_files: false

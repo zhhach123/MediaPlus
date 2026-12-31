@@ -10,7 +10,10 @@ import com.zhhach.mediaplus.feature.anime.model.AnimeHistoryItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeItem
 import com.zhhach.mediaplus.feature.anime.model.AnimeSection
 import com.zhhach.mediaplus.feature.anime.model.AnimeSourceId
+import com.zhhach.mediaplus.feature.player.ResolvedVideoSource
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.feature.player.VideoSourceOption
+import com.zhhach.mediaplus.feature.player.matchEpisodeIndex
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -285,6 +288,9 @@ class AnimeViewModel : ViewModel() {
         animeTitle: String,
         episode: AnimeEpisode,
         sourceId: AnimeSourceId = _uiState.value.selectedAnimeSource,
+        detail: AnimeDetail? = _uiState.value.animeDetail?.takeIf {
+            _uiState.value.selectedAnimeItem?.detailUrl == animeItem.detailUrl
+        },
         onReadyToPlay: (VideoPlayRequest) -> Unit
     ) {
         _uiState.update { it.copy(resolvingEpisodeName = episode.name) }
@@ -296,12 +302,24 @@ class AnimeViewModel : ViewModel() {
                         item = animeItem.copy(title = animeTitle),
                         episode = episode
                     )
+                    val initialReferer = stream.headers["Referer"].orEmpty()
+                    val (sourceOptions, initialSourceIndex) = buildAnimeSourceOptions(
+                        animeItem = animeItem,
+                        animeTitle = animeTitle,
+                        episode = episode,
+                        sourceId = sourceId,
+                        detail = detail,
+                        initialStreamUrl = stream.url,
+                        initialReferer = initialReferer
+                    )
                     _uiState.update { it.copy(resolvingEpisodeName = null) }
                     onReadyToPlay(
                         VideoPlayRequest(
                             title = "$animeTitle · ${episode.name}",
                             url = stream.url,
-                            referer = stream.headers["Referer"].orEmpty()
+                            referer = initialReferer,
+                            sources = sourceOptions,
+                            initialSourceIndex = initialSourceIndex
                         )
                     )
                 }
@@ -314,6 +332,76 @@ class AnimeViewModel : ViewModel() {
                     }
                 }
         }
+    }
+
+    private fun buildAnimeSourceOptions(
+        animeItem: AnimeItem,
+        animeTitle: String,
+        episode: AnimeEpisode,
+        sourceId: AnimeSourceId,
+        detail: AnimeDetail?,
+        initialStreamUrl: String,
+        initialReferer: String
+    ): Pair<List<VideoSourceOption>, Int> {
+        val channels = detail?.channels?.entries?.sortedBy { it.key }.orEmpty()
+        if (channels.size <= 1) return emptyList<VideoSourceOption>() to 0
+
+        val currentChannelEntry = channels.firstOrNull { (_, eps) ->
+            eps.any { it.url == episode.url }
+        } ?: channels.firstOrNull { (_, eps) ->
+            eps.any { it.name == episode.name }
+        }
+        val currentChannelKey = currentChannelEntry?.key
+        val currentChannelEps = currentChannelEntry?.value.orEmpty()
+        val currentEpIdx = currentChannelEps.indexOfFirst { it.url == episode.url }
+            .takeIf { it >= 0 }
+            ?: currentChannelEps.indexOfFirst { it.name == episode.name }.coerceAtLeast(0)
+        val currentCount = currentChannelEps.size.coerceAtLeast(1)
+
+        val options = mutableListOf<VideoSourceOption>()
+        var initialIdx = 0
+
+        channels.forEach { (channelKey, eps) ->
+            if (channelKey == currentChannelKey) {
+                initialIdx = options.size
+                options += VideoSourceOption(
+                    id = "${sourceId.name}:$channelKey:${episode.url}",
+                    label = "播放线路 ${channelKey + 1}",
+                    subtitle = episode.name,
+                    url = initialStreamUrl,
+                    referer = initialReferer
+                )
+            } else {
+                val matchedIdx = matchEpisodeIndex(
+                    targetName = episode.name,
+                    targetIndex = currentEpIdx,
+                    targetCount = currentCount,
+                    candidateNames = eps.map { it.name }
+                )
+                val matchedEp = matchedIdx?.let { eps.getOrNull(it) }
+                if (matchedEp != null) {
+                    options += VideoSourceOption(
+                        id = "${sourceId.name}:$channelKey:${matchedEp.url}",
+                        label = "播放线路 ${channelKey + 1}",
+                        subtitle = matchedEp.name,
+                        resolver = {
+                            val resolved = repository.getVideoStream(matchedEp.url, sourceId)
+                            repository.recordHistory(
+                                sourceId = sourceId,
+                                item = animeItem.copy(title = animeTitle),
+                                episode = matchedEp
+                            )
+                            ResolvedVideoSource(
+                                url = resolved.url,
+                                referer = resolved.headers["Referer"].orEmpty(),
+                                title = "$animeTitle · ${matchedEp.name}"
+                            )
+                        }
+                    )
+                }
+            }
+        }
+        return if (options.size > 1) options to initialIdx else emptyList<VideoSourceOption>() to 0
     }
 
     fun resumeHistory(

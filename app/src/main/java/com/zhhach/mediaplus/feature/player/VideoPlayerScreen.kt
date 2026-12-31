@@ -26,9 +26,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +39,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,10 +67,12 @@ import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -74,6 +81,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -94,6 +102,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -144,18 +153,88 @@ import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.ui.theme.LocalIsTv
 import com.zhhach.mediaplus.ui.theme.tvFocusRing
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+data class ResolvedVideoSource(
+    val url: String,
+    val referer: String = "",
+    val title: String? = null
+)
+
+data class VideoSourceOption(
+    val id: String,
+    val label: String,
+    val subtitle: String = "",
+    val url: String = "",
+    val referer: String = "",
+    val resolver: (suspend () -> ResolvedVideoSource)? = null
+)
 
 data class VideoPlayRequest(
     val title: String,
     val url: String,
     val referer: String = "",
-    val torrentInfoHash: String? = null
+    val torrentInfoHash: String? = null,
+    val sources: List<VideoSourceOption> = emptyList(),
+    val initialSourceIndex: Int = 0,
+    val onSourceSelected: ((Int) -> Unit)? = null
 )
+
+private class PendingSeekRef(
+    var targetPosMs: Long = 0L,
+    var sourceLabel: String? = null,
+    var lastValidPosMs: Long = 0L
+)
+
+private val EPISODE_NUMBER_REGEX = Regex(
+    """(?:第\s*0*(\d{1,4})\s*[集话期]?|\bEP?\s*0*(\d{1,4})\b|^0*(\d{1,4})$)""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun normalizeEpisodeLabel(raw: String): String =
+    raw.trim().lowercase(Locale.ROOT).replace(Regex("""[\s\-_·•()（）\[\]【】]"""), "")
+
+private fun extractEpisodeNumber(raw: String): Int? {
+    val m = EPISODE_NUMBER_REGEX.find(raw.trim()) ?: return null
+    val token = m.groupValues.drop(1).firstOrNull { it.isNotBlank() } ?: return null
+    return token.toIntOrNull()
+}
+
+internal fun matchEpisodeIndex(
+    targetName: String,
+    targetIndex: Int,
+    targetCount: Int,
+    candidateNames: List<String>
+): Int? {
+    if (candidateNames.isEmpty()) return null
+    val normTarget = normalizeEpisodeLabel(targetName)
+    if (normTarget.isNotBlank()) {
+        val exactIdx = candidateNames.indexOfFirst { normalizeEpisodeLabel(it) == normTarget }
+        if (exactIdx >= 0) return exactIdx
+    }
+    val targetNum = extractEpisodeNumber(targetName)
+    if (targetNum != null) {
+        val numIdx = candidateNames.indexOfFirst { extractEpisodeNumber(it) == targetNum }
+        if (numIdx >= 0) return numIdx
+    }
+    if (targetCount == 1 && candidateNames.size == 1) {
+        return 0
+    }
+    if (targetIndex in candidateNames.indices) {
+        return targetIndex
+    }
+    return null
+}
 
 @OptIn(UnstableApi::class)
 private enum class VideoResizeMode(
@@ -212,8 +291,63 @@ fun VideoPlayerScreen(
     }
 
     val isTv = LocalIsTv.current
+    val coroutineScope = rememberCoroutineScope()
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
+    val activeSourceFocusRequester = remember { FocusRequester() }
+
+    val hasMultipleSources = request.sources.size > 1
+    var activeTitle by remember(request) { mutableStateOf(request.title) }
+    var activeUrl by remember(request) { mutableStateOf(request.url) }
+    var activeReferer by remember(request) { mutableStateOf(request.referer) }
+    var activeSourceIndex by remember(request) {
+        mutableIntStateOf(
+            if (request.sources.isNotEmpty()) {
+                request.initialSourceIndex.coerceIn(0, request.sources.lastIndex)
+            } else {
+                0
+            }
+        )
+    }
+    val resolvedSourceCache = remember(request) {
+        mutableMapOf<Int, ResolvedVideoSource>().apply {
+            if (request.sources.isNotEmpty()) {
+                val initIdx = request.initialSourceIndex.coerceIn(0, request.sources.lastIndex)
+                put(initIdx, ResolvedVideoSource(request.url, request.referer, request.title))
+            }
+        }
+    }
+    val pendingSeekRef = remember(request) { PendingSeekRef() }
+    var isSwitchingSource by remember(request) { mutableStateOf(false) }
+    var switchingSourceLabel by remember(request) { mutableStateOf<String?>(null) }
+    var showSourcePanel by remember { mutableStateOf(false) }
+    var sourceSwitchJob by remember { mutableStateOf<Job?>(null) }
+
+    // Source speed-test state
+    var sourceSpeedMap by remember(request) { mutableStateOf<Map<Int, SourceSpeedState>>(emptyMap()) }
+    var singleStreamSpeed by remember(activeUrl) { mutableStateOf<SourceSpeedState>(SourceSpeedState.Idle) }
+    var isSpeedTesting by remember(request) { mutableStateOf(false) }
+    var speedTestJob by remember { mutableStateOf<Job?>(null) }
+
+    val fastestSourceIndex: Int? = remember(sourceSpeedMap) {
+        sourceSpeedMap.entries
+            .mapNotNull { (idx, st) ->
+                val ok = st as? SourceSpeedState.Success ?: return@mapNotNull null
+                idx to ok
+            }
+            .maxWithOrNull(
+                compareBy<Pair<Int, SourceSpeedState.Success>> { it.second.speedBps }
+                    .thenByDescending { -it.second.latencyMs }
+            )
+            ?.first
+    }
+
+    DisposableEffect(request) {
+        onDispose {
+            speedTestJob?.cancel()
+            sourceSwitchJob?.cancel()
+        }
+    }
 
     var isFullscreen by remember { mutableStateOf(isTv) }
     var isLocked by remember { mutableStateOf(false) }
@@ -240,26 +374,26 @@ fun VideoPlayerScreen(
 
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var adFilterEnabled by remember { mutableStateOf(M3u8AdFilterPrefs.isEnabled(context)) }
-    var filteredAdResult by remember(request.url, adFilterEnabled) {
+    var filteredAdResult by remember(activeUrl, adFilterEnabled) {
         mutableStateOf<M3u8AdFilterResult?>(null)
     }
 
-    val isHlsStream = remember(request.url) {
-        request.url.contains(".m3u8", ignoreCase = true)
+    val isHlsStream = remember(activeUrl) {
+        activeUrl.contains(".m3u8", ignoreCase = true)
     }
-    val canOfflineCache = remember(request.url, request.torrentInfoHash) {
+    val canOfflineCache = remember(activeUrl, request.torrentInfoHash) {
         request.torrentInfoHash == null &&
-            (request.url.startsWith("http://") || request.url.startsWith("https://")) &&
-            !request.url.startsWith("http://127.0.0.1") &&
-            !request.url.startsWith("http://localhost")
+            (activeUrl.startsWith("http://") || activeUrl.startsWith("https://")) &&
+            !activeUrl.startsWith("http://127.0.0.1") &&
+            !activeUrl.startsWith("http://localhost")
     }
 
     val castState by dlnaCastManager.state.collectAsState()
     val torrentTasks by app.torrentEngine.tasks.collectAsState()
     val videoCacheTasks by app.videoCacheDownloadManager.tasks.collectAsState()
-    val activeCacheTask: VideoCacheTask? = remember(videoCacheTasks, request.url) {
+    val activeCacheTask: VideoCacheTask? = remember(videoCacheTasks, activeUrl) {
         videoCacheTasks.firstOrNull {
-            it.sourceUrl == request.url && it.status != VideoCacheStatus.CANCELED
+            it.sourceUrl == activeUrl && it.status != VideoCacheStatus.CANCELED
         }
     }
     val activeTorrent: TorrentTask? = remember(torrentTasks, request.torrentInfoHash) {
@@ -281,8 +415,14 @@ fun VideoPlayerScreen(
         showFlashMessage("画面：${next.label}（${next.description}）")
     }
 
+    // Close source selector panel first on system back
+    BackHandler(enabled = showSourcePanel) {
+        showSourcePanel = false
+        controlsTick++
+    }
+
     // Press system back in fullscreen -> exit fullscreen first
-    BackHandler(enabled = isFullscreen) {
+    BackHandler(enabled = isFullscreen && !showSourcePanel) {
         isLocked = false
         isFullscreen = false
     }
@@ -294,7 +434,7 @@ fun VideoPlayerScreen(
     // Auto-dismiss transient flash HUD (play/pause & aspect ratio banner)
     LaunchedEffect(flashNonce) {
         if (flashNonce > 0) {
-            delay(1150L)
+            delay(1500L)
             if (activeHud is PlayerHudState.FlashMessage) {
                 activeHud = null
             }
@@ -302,8 +442,8 @@ fun VideoPlayerScreen(
     }
 
     // Auto-hide controls overlay after 4s of inactivity while playing
-    LaunchedEffect(showControls, controlsTick, isPlaying, isSliderScrubbing, showSpeedMenu, showCastDialog) {
-        if (showControls && isPlaying && !isSliderScrubbing && !showSpeedMenu && !showCastDialog) {
+    LaunchedEffect(showControls, controlsTick, isPlaying, isSliderScrubbing, showSpeedMenu, showCastDialog, showSourcePanel) {
+        if (showControls && isPlaying && !isSliderScrubbing && !showSpeedMenu && !showCastDialog && !showSourcePanel) {
             delay(4000L)
             showControls = false
         }
@@ -381,19 +521,20 @@ fun VideoPlayerScreen(
         }
     }
 
-    val exoPlayer = remember(request.url, request.referer, adFilterEnabled) {
+    val exoPlayer = remember(activeUrl, activeReferer, adFilterEnabled) {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(HttpClient.DEFAULT_USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(20_000)
             .setReadTimeoutMs(30_000)
             .apply {
-                if (request.referer.isNotBlank()) {
-                    setDefaultRequestProperties(mapOf("Referer" to request.referer))
+                if (activeReferer.isNotBlank()) {
+                    setDefaultRequestProperties(mapOf("Referer" to activeReferer))
                 }
             }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        val mediaItem = MediaItem.fromUri(request.url)
+        val mediaItem = MediaItem.fromUri(activeUrl)
+        val initialSeekMs = pendingSeekRef.targetPosMs
 
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -408,6 +549,28 @@ fun VideoPlayerScreen(
                         isBuffering = playbackState == Player.STATE_BUFFERING
                         if (duration > 0L) {
                             durationMs = duration
+                        }
+                        if (playbackState == Player.STATE_READY) {
+                            val desired = pendingSeekRef.targetPosMs
+                            if (desired > 0L) {
+                                val dur = duration
+                                val safeTarget = if (dur > 3_000L) {
+                                    desired.coerceIn(0L, (dur - 2_000L).coerceAtLeast(0L))
+                                } else {
+                                    desired
+                                }
+                                if (abs(currentPosition - safeTarget) > 3_000L) {
+                                    seekTo(safeTarget)
+                                }
+                                currentPosMs = safeTarget
+                                pendingSeekRef.lastValidPosMs = safeTarget
+                                val switchedLabel = pendingSeekRef.sourceLabel
+                                pendingSeekRef.targetPosMs = 0L
+                                pendingSeekRef.sourceLabel = null
+                                if (!switchedLabel.isNullOrBlank() && safeTarget > 1_000L) {
+                                    showFlashMessage("已切至「$switchedLabel」· 跳转 ${formatTimeMs(safeTarget)}")
+                                }
+                            }
                         }
                     }
 
@@ -428,16 +591,178 @@ fun VideoPlayerScreen(
                 } else {
                     setMediaItem(mediaItem)
                 }
+                if (initialSeekMs > 0L) {
+                    seekTo(initialSeekMs)
+                }
+                playbackParameters = PlaybackParameters(playbackSpeed)
                 prepare()
                 playWhenReady = true
             }
     }
 
+    fun applyResolvedSource(
+        index: Int,
+        option: VideoSourceOption,
+        resolved: ResolvedVideoSource,
+        resumePosMs: Long
+    ) {
+        pendingSeekRef.targetPosMs = resumePosMs
+        pendingSeekRef.sourceLabel = option.label
+        if (resumePosMs > 0L) {
+            pendingSeekRef.lastValidPosMs = resumePosMs
+            currentPosMs = resumePosMs
+        }
+        errorMessage = null
+        isBuffering = true
+        isSwitchingSource = false
+        switchingSourceLabel = null
+        activeSourceIndex = index
+        activeUrl = resolved.url
+        activeReferer = resolved.referer
+        if (!resolved.title.isNullOrBlank()) {
+            activeTitle = resolved.title
+        }
+        request.onSourceSelected?.invoke(index)
+        controlsTick++
+        if (resumePosMs > 1_000L) {
+            showFlashMessage("切换至「${option.label}」，将跳转 ${formatTimeMs(resumePosMs)}")
+        } else {
+            showFlashMessage("已切换至「${option.label}」")
+        }
+    }
+
+    fun switchToSource(index: Int) {
+        if (index !in request.sources.indices) return
+        if (index == activeSourceIndex && errorMessage == null && !isSwitchingSource) {
+            showSourcePanel = false
+            return
+        }
+        val option = request.sources[index]
+        val livePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val resumePosMs = when {
+            livePos > 1_000L -> livePos
+            currentPosMs > 1_000L -> currentPosMs
+            pendingSeekRef.targetPosMs > 1_000L -> pendingSeekRef.targetPosMs
+            else -> pendingSeekRef.lastValidPosMs
+        }
+        showSourcePanel = false
+        sourceSwitchJob?.cancel()
+
+        val cached = resolvedSourceCache[index]
+        if (cached != null) {
+            applyResolvedSource(index, option, cached, resumePosMs)
+            return
+        }
+        if (option.url.isNotBlank()) {
+            val direct = ResolvedVideoSource(
+                url = option.url,
+                referer = option.referer,
+                title = null
+            )
+            resolvedSourceCache[index] = direct
+            applyResolvedSource(index, option, direct, resumePosMs)
+            return
+        }
+        val resolver = option.resolver
+        if (resolver == null) {
+            showFlashMessage("该线路暂无可用播放地址")
+            return
+        }
+        isSwitchingSource = true
+        switchingSourceLabel = option.label
+        errorMessage = null
+        sourceSwitchJob = coroutineScope.launch {
+            runCatching { resolver() }
+                .onSuccess { resolved ->
+                    if (resolved.url.isBlank()) {
+                        isSwitchingSource = false
+                        switchingSourceLabel = null
+                        showFlashMessage("「${option.label}」未返回播放地址，请换其他源")
+                    } else {
+                        resolvedSourceCache[index] = resolved
+                        applyResolvedSource(index, option, resolved, resumePosMs)
+                    }
+                }
+                .onFailure { err ->
+                    isSwitchingSource = false
+                    switchingSourceLabel = null
+                    showFlashMessage("切换「${option.label}」失败: ${err.localizedMessage ?: "请尝试其他源"}")
+                }
+        }
+    }
+
+    fun runSingleStreamSpeedTest() {
+        speedTestJob?.cancel()
+        isSpeedTesting = true
+        singleStreamSpeed = SourceSpeedState.Testing
+        val targetUrl = activeUrl
+        val targetReferer = activeReferer
+        speedTestJob = coroutineScope.launch {
+            val result = VideoSourceSpeedTester.testStream(targetUrl, targetReferer)
+            singleStreamSpeed = result
+            isSpeedTesting = false
+            when (result) {
+                is SourceSpeedState.Success -> showFlashMessage("测速：${result.shortLabel()}")
+                is SourceSpeedState.Failed -> showFlashMessage("测速失败：${result.reason}")
+                else -> Unit
+            }
+        }
+    }
+
+    fun runAllSourcesSpeedTest() {
+        if (!hasMultipleSources) {
+            runSingleStreamSpeedTest()
+            return
+        }
+        speedTestJob?.cancel()
+        isSpeedTesting = true
+        sourceSpeedMap = request.sources.indices.associateWith { SourceSpeedState.Testing }
+        val sourcesSnapshot = request.sources
+        speedTestJob = coroutineScope.launch {
+            val semaphore = Semaphore(3)
+            try {
+                sourcesSnapshot.mapIndexed { idx, option ->
+                    async {
+                        semaphore.withPermit {
+                            val resolved = resolvedSourceCache[idx]
+                                ?: if (option.url.isNotBlank()) {
+                                    ResolvedVideoSource(option.url, option.referer, null).also {
+                                        resolvedSourceCache[idx] = it
+                                    }
+                                } else {
+                                    option.resolver?.let { resolver ->
+                                        runCatching { resolver() }.getOrNull()?.also {
+                                            if (it.url.isNotBlank()) resolvedSourceCache[idx] = it
+                                        }
+                                    }
+                                }
+                            val result = if (resolved == null || resolved.url.isBlank()) {
+                                SourceSpeedState.Failed("解析失败")
+                            } else {
+                                VideoSourceSpeedTester.testStream(resolved.url, resolved.referer)
+                            }
+                            sourceSpeedMap = sourceSpeedMap + (idx to result)
+                            if (idx == activeSourceIndex) {
+                                singleStreamSpeed = result
+                            }
+                        }
+                    }
+                }.awaitAll()
+            } finally {
+                isSpeedTesting = false
+            }
+        }
+    }
+
     // Poll playback position smoothly for bottom progress bar
     LaunchedEffect(exoPlayer) {
         while (isActive) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             if (!isSliderScrubbing) {
-                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                currentPosMs = pos
+            }
+            if (pos > 1_000L && pendingSeekRef.targetPosMs <= 0L) {
+                pendingSeekRef.lastValidPosMs = pos
             }
             val dur = exoPlayer.duration
             if (dur > 0L) {
@@ -469,8 +794,11 @@ fun VideoPlayerScreen(
     val topBottomEdgeGuardPx = with(density) { (if (isFullscreen) 30.dp else 16.dp).toPx() }
     val dragSlopPx = with(density) { 10.dp.toPx() }
 
-    LaunchedEffect(showControls, isTv) {
-        if (!showControls) {
+    LaunchedEffect(showControls, showSourcePanel, isTv) {
+        if (showSourcePanel) {
+            delay(80)
+            runCatching { activeSourceFocusRequester.requestFocus() }
+        } else if (!showControls) {
             runCatching { rootFocusRequester.requestFocus() }
         } else if (isTv && !isLocked && !castState.isCasting && !castState.isConnecting) {
             delay(80)
@@ -483,6 +811,7 @@ fun VideoPlayerScreen(
         val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, total.coerceAtLeast(0L))
         exoPlayer.seekTo(target)
         currentPosMs = target
+        if (target > 1_000L) pendingSeekRef.lastValidPosMs = target
         activeHud = PlayerHudState.Seek(
             targetMs = target,
             durationMs = total,
@@ -499,7 +828,7 @@ fun VideoPlayerScreen(
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                if (showCastDialog || showSpeedMenu || castState.isCasting) return@onPreviewKeyEvent false
+                if (showCastDialog || showSpeedMenu || showSourcePanel || castState.isCasting) return@onPreviewKeyEvent false
                 when (keyEvent.key) {
                     Key.MediaPlayPause, Key.Spacebar -> {
                         if (exoPlayer.isPlaying) {
@@ -769,6 +1098,7 @@ fun VideoPlayerScreen(
                                     if (mode == GestureTrackMode.SEEK && seekTargetMs >= 0L) {
                                         exoPlayer.seekTo(seekTargetMs)
                                         currentPosMs = seekTargetMs
+                                        if (seekTargetMs > 1_000L) pendingSeekRef.lastValidPosMs = seekTargetMs
                                     }
                                     if (activeHud !is PlayerHudState.FlashMessage) {
                                         activeHud = null
@@ -827,13 +1157,110 @@ fun VideoPlayerScreen(
                         )
                     }
                     Text(
-                        text = request.title,
+                        text = activeTitle,
                         color = Color.White,
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (hasMultipleSources) {
+                        val currentSourceLabel = request.sources.getOrNull(activeSourceIndex)?.label.orEmpty()
+                        Surface(
+                            color = if (showSourcePanel) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.88f)
+                            } else {
+                                Color.White.copy(alpha = 0.16f)
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .tvFocusRing(shape = RoundedCornerShape(8.dp), focusBorderColor = Color.White)
+                                .clickable {
+                                    controlsTick++
+                                    showSourcePanel = !showSourcePanel
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = "切换播放源",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (isFullscreen && currentSourceLabel.isNotBlank()) {
+                                        "换源·$currentSourceLabel"
+                                    } else {
+                                        "换源"
+                                    },
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 128.dp)
+                                )
+                            }
+                        }
+                    }
+                    // Speed test quick pill in top bar
+                    val topSpeedState = if (hasMultipleSources) {
+                        sourceSpeedMap[activeSourceIndex] ?: SourceSpeedState.Idle
+                    } else {
+                        singleStreamSpeed
+                    }
+                    Surface(
+                        color = Color.White.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .tvFocusRing(shape = RoundedCornerShape(8.dp), focusBorderColor = Color.White)
+                            .clickable {
+                                controlsTick++
+                                if (hasMultipleSources) {
+                                    showSourcePanel = true
+                                    if (!isSpeedTesting) runAllSourcesSpeedTest()
+                                } else if (!isSpeedTesting) {
+                                    runSingleStreamSpeedTest()
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            if (isSpeedTesting) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 1.6.dp,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.NetworkCheck,
+                                    contentDescription = "测速",
+                                    tint = speedAccentColor(topSpeedState, defaultColor = Color.White),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                            Text(
+                                text = when {
+                                    isSpeedTesting -> "测速中"
+                                    topSpeedState is SourceSpeedState.Success -> topSpeedState.compactLabel()
+                                    topSpeedState is SourceSpeedState.Failed -> topSpeedState.reason
+                                    else -> "测速"
+                                },
+                                color = speedAccentColor(topSpeedState, defaultColor = Color.White),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                    }
                     // Aspect ratio / screen fill switcher
                     Surface(
                         color = Color.White.copy(alpha = 0.16f),
@@ -931,7 +1358,7 @@ fun VideoPlayerScreen(
                     IconButton(onClick = {
                         runCatching {
                             val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(request.url.toUri(), "video/*")
+                                setDataAndType(activeUrl.toUri(), "video/*")
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             context.startActivity(intent)
@@ -1037,6 +1464,7 @@ fun VideoPlayerScreen(
                             val target = sliderScrubPosMs.toLong().coerceIn(0L, durationMs.coerceAtLeast(0L))
                             exoPlayer.seekTo(target)
                             currentPosMs = target
+                            if (target > 1_000L) pendingSeekRef.lastValidPosMs = target
                             isSliderScrubbing = false
                             controlsTick++
                         },
@@ -1120,6 +1548,28 @@ fun VideoPlayerScreen(
                         exoPlayer.play()
                     }
                 )
+            } else if (isSwitchingSource) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.78f),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "正在切换至「${switchingSourceLabel ?: "新播放源"}」...",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
             } else if (isBuffering && errorMessage == null && activeHud == null) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = Color.White)
@@ -1140,7 +1590,7 @@ fun VideoPlayerScreen(
                 }
             }
 
-            if (!castState.isCasting && !castState.isConnecting) {
+            if (!castState.isCasting && !castState.isConnecting && !isSwitchingSource) {
                 errorMessage?.let { err ->
                     Surface(
                         color = Color.Black.copy(alpha = 0.85f),
@@ -1153,18 +1603,300 @@ fun VideoPlayerScreen(
                         ) {
                             Text(err, color = Color(0xFFFF8A80), style = MaterialTheme.typography.bodyMedium)
                             Spacer(modifier = Modifier.height(12.dp))
-                            AssistChip(
-                                onClick = {
-                                    errorMessage = null
-                                    isBuffering = true
-                                    exoPlayer.prepare()
-                                    exoPlayer.play()
-                                },
-                                label = { Text("重新加载", color = Color.White) },
-                                colors = AssistChipDefaults.assistChipColors(
-                                    containerColor = MaterialTheme.colorScheme.primary
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AssistChip(
+                                    onClick = {
+                                        errorMessage = null
+                                        isBuffering = true
+                                        exoPlayer.prepare()
+                                        exoPlayer.play()
+                                    },
+                                    label = { Text("重新加载", color = Color.White) },
+                                    colors = AssistChipDefaults.assistChipColors(
+                                        containerColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    modifier = Modifier.tvFocusRing(
+                                        shape = RoundedCornerShape(8.dp),
+                                        focusBorderColor = Color.White,
+                                        includeChildFocus = true
+                                    )
                                 )
-                            )
+                                if (hasMultipleSources) {
+                                    AssistChip(
+                                        onClick = {
+                                            showSourcePanel = true
+                                            controlsTick++
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Rounded.SwapHoriz,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text("切换播放源", color = Color.White) },
+                                        colors = AssistChipDefaults.assistChipColors(
+                                            containerColor = Color.White.copy(alpha = 0.22f)
+                                        ),
+                                        modifier = Modifier.tvFocusRing(
+                                            shape = RoundedCornerShape(8.dp),
+                                            focusBorderColor = Color.White,
+                                            includeChildFocus = true
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fullscreen right-side translucent source selector panel (touch & Android TV D-pad friendly)
+            if (isFullscreen && showSourcePanel && hasMultipleSources) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.35f))
+                        .clickable {
+                            showSourcePanel = false
+                            controlsTick++
+                        }
+                ) {
+                    val resumeHintPos = currentPosMs.takeIf { it > 1_000L } ?: pendingSeekRef.lastValidPosMs
+                    Surface(
+                        color = Color(0xE6141418),
+                        shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .widthIn(min = 240.dp, max = 300.dp)
+                            .clickable(enabled = false) {}
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .displayCutoutPadding()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "切换播放源 (${request.sources.size})",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (resumeHintPos > 1_000L) {
+                                            "切换后自动跳转至 ${formatTimeMs(resumeHintPos)}"
+                                        } else {
+                                            "切换后自动保持当前播放进度"
+                                        },
+                                        color = Color.White.copy(alpha = 0.68f),
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        showSourcePanel = false
+                                        controlsTick++
+                                    },
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .tvFocusRing(
+                                            shape = CircleShape,
+                                            focusBorderColor = Color.White,
+                                            includeChildFocus = true
+                                        )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "关闭",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            // Speed test toolbar inside fullscreen drawer
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .tvFocusRing(shape = RoundedCornerShape(8.dp), focusBorderColor = Color.White)
+                                        .clickable(enabled = !isSpeedTesting) {
+                                            controlsTick++
+                                            runAllSourcesSpeedTest()
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        if (isSpeedTesting) {
+                                            CircularProgressIndicator(
+                                                color = Color.White,
+                                                strokeWidth = 1.8.dp,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.NetworkCheck,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = if (isSpeedTesting) {
+                                                "测速中..."
+                                            } else if (sourceSpeedMap.isEmpty()) {
+                                                "检测各源速度"
+                                            } else {
+                                                "重新测速"
+                                            },
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                if (fastestSourceIndex != null && fastestSourceIndex != activeSourceIndex) {
+                                    Surface(
+                                        color = Color(0xFF2E7D32).copy(alpha = 0.85f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier
+                                            .tvFocusRing(shape = RoundedCornerShape(8.dp), focusBorderColor = Color.White)
+                                            .clickable { switchToSource(fastestSourceIndex) }
+                                    ) {
+                                        Text(
+                                            text = "切至最快",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                request.sources.forEachIndexed { idx, option ->
+                                    val isSelected = idx == activeSourceIndex
+                                    val isFastest = idx == fastestSourceIndex
+                                    val speedState = sourceSpeedMap[idx] ?: SourceSpeedState.Idle
+                                    Surface(
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                                        } else {
+                                            Color.White.copy(alpha = 0.08f)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (isSelected) Modifier.focusRequester(activeSourceFocusRequester)
+                                                else Modifier
+                                            )
+                                            .tvFocusRing(
+                                                shape = RoundedCornerShape(10.dp),
+                                                focusBorderColor = Color.White
+                                            )
+                                            .clickable { switchToSource(idx) }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = option.label,
+                                                        color = if (isSelected) {
+                                                            MaterialTheme.colorScheme.primaryContainer
+                                                        } else {
+                                                            Color.White
+                                                        },
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (isFastest) {
+                                                        Surface(
+                                                            color = Color(0xFF4CAF50).copy(alpha = 0.26f),
+                                                            shape = RoundedCornerShape(4.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "最快",
+                                                                color = Color(0xFF81C784),
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (option.subtitle.isNotBlank()) {
+                                                    Text(
+                                                        text = option.subtitle,
+                                                        color = Color.White.copy(alpha = 0.65f),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                if (speedState !is SourceSpeedState.Idle) {
+                                                    SourceSpeedBadge(
+                                                        speedState = speedState,
+                                                        onDarkSurface = true
+                                                    )
+                                                }
+                                            }
+                                            if (isSelected) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CheckCircle,
+                                                    contentDescription = "当前线路",
+                                                    tint = MaterialTheme.colorScheme.primaryContainer,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1183,15 +1915,146 @@ fun VideoPlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = request.title,
+                    text = activeTitle,
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground
                 )
+
+                if (hasMultipleSources) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "播放源（切换后自动跳转进度）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (fastestSourceIndex != null && fastestSourceIndex != activeSourceIndex) {
+                                    TextButton(
+                                        onClick = { switchToSource(fastestSourceIndex) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text(
+                                            text = "切至最快",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color(0xFF2E7D32)
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    enabled = !isSpeedTesting,
+                                    onClick = { runAllSourcesSpeedTest() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    if (isSpeedTesting) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 1.8.dp,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.NetworkCheck,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isSpeedTesting) "测速中" else "一键测速",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(end = 4.dp)
+                        ) {
+                            itemsIndexed(request.sources) { idx, option ->
+                                val speedState = sourceSpeedMap[idx] ?: SourceSpeedState.Idle
+                                val isFastest = idx == fastestSourceIndex
+                                FilterChip(
+                                    selected = idx == activeSourceIndex,
+                                    onClick = { switchToSource(idx) },
+                                    label = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(option.label, maxLines = 1)
+                                            when (speedState) {
+                                                SourceSpeedState.Testing -> CircularProgressIndicator(
+                                                    strokeWidth = 1.6.dp,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                                is SourceSpeedState.Success -> Text(
+                                                    text = if (isFastest) "⚡${speedState.compactLabel()}" else speedState.compactLabel(),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = speedAccentColor(
+                                                        state = speedState,
+                                                        defaultColor = MaterialTheme.colorScheme.primary,
+                                                        onDarkSurface = false
+                                                    )
+                                                )
+                                                is SourceSpeedState.Failed -> Text(
+                                                    text = speedState.reason,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                                SourceSpeedState.Idle -> Unit
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
 
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    AssistChip(
+                        onClick = {
+                            if (hasMultipleSources) runAllSourcesSpeedTest() else runSingleStreamSpeedTest()
+                        },
+                        leadingIcon = {
+                            if (isSpeedTesting) {
+                                CircularProgressIndicator(strokeWidth = 1.8.dp, modifier = Modifier.size(16.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.NetworkCheck,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        },
+                        label = {
+                            val st = if (hasMultipleSources) {
+                                sourceSpeedMap[activeSourceIndex] ?: singleStreamSpeed
+                            } else {
+                                singleStreamSpeed
+                            }
+                            Text(
+                                when {
+                                    isSpeedTesting -> "正在测速..."
+                                    st is SourceSpeedState.Success -> "线路速度: ${st.shortLabel()}"
+                                    st is SourceSpeedState.Failed -> "测速: ${st.reason}"
+                                    else -> "线路测速"
+                                }
+                            )
+                        }
+                    )
                     AssistChip(
                         onClick = { cycleResizeMode() },
                         leadingIcon = {
@@ -1250,9 +2113,9 @@ fun VideoPlayerScreen(
 
                                     else -> {
                                         app.videoCacheDownloadManager.enqueueDownload(
-                                            title = request.title,
-                                            url = request.url,
-                                            referer = request.referer
+                                            title = activeTitle,
+                                            url = activeUrl,
+                                            referer = activeReferer
                                         )
                                         Toast.makeText(
                                             context,
@@ -1299,6 +2162,9 @@ fun VideoPlayerScreen(
                     if (isHlsStream) {
                         AssistChip(
                             onClick = {
+                                val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                    .takeIf { it > 1_000L } ?: pendingSeekRef.lastValidPosMs
+                                pendingSeekRef.targetPosMs = resumePos
                                 val next = !adFilterEnabled
                                 adFilterEnabled = next
                                 M3u8AdFilterPrefs.setEnabled(context, next)
@@ -1476,17 +2342,150 @@ fun VideoPlayerScreen(
         }
     }
 
+    if (!isFullscreen && showSourcePanel && hasMultipleSources) {
+        val resumeHintPos = currentPosMs.takeIf { it > 1_000L } ?: pendingSeekRef.lastValidPosMs
+        AlertDialog(
+            onDismissRequest = { showSourcePanel = false },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("切换播放源 (${request.sources.size})")
+                    TextButton(
+                        enabled = !isSpeedTesting,
+                        onClick = { runAllSourcesSpeedTest() }
+                    ) {
+                        if (isSpeedTesting) {
+                            CircularProgressIndicator(strokeWidth = 1.8.dp, modifier = Modifier.size(14.dp))
+                        } else {
+                            Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isSpeedTesting) "测速中" else "全部测速")
+                    }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (resumeHintPos > 1_000L) {
+                            "切换后将自动跳转至 ${formatTimeMs(resumeHintPos)}"
+                        } else {
+                            "切换后将自动保持当前播放进度"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    request.sources.forEachIndexed { idx, option ->
+                        val isSelected = idx == activeSourceIndex
+                        val isFastest = idx == fastestSourceIndex
+                        val speedState = sourceSpeedMap[idx] ?: SourceSpeedState.Idle
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { switchToSource(idx) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = option.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                        if (isFastest) {
+                                            Surface(
+                                                color = Color(0xFF2E7D32).copy(alpha = 0.14f),
+                                                shape = RoundedCornerShape(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = "最快",
+                                                    color = Color(0xFF2E7D32),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (option.subtitle.isNotBlank()) {
+                                        Text(
+                                            text = option.subtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (speedState !is SourceSpeedState.Idle) {
+                                        SourceSpeedBadge(
+                                            speedState = speedState,
+                                            onDarkSurface = false
+                                        )
+                                    }
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "当前线路",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                if (fastestSourceIndex != null && fastestSourceIndex != activeSourceIndex) {
+                    TextButton(onClick = { switchToSource(fastestSourceIndex) }) {
+                        Text("切至最快源", color = Color(0xFF2E7D32))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSourcePanel = false }) {
+                    Text("关闭")
+                }
+            }
+        )
+    }
+
     if (showCastDialog) {
         DlnaDevicePickerDialog(
             castState = castState,
-            hasReferer = request.referer.isNotBlank(),
+            hasReferer = activeReferer.isNotBlank(),
             onRefresh = { dlnaCastManager.startDiscovery() },
             onSelectDevice = { device ->
                 val startPos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 dlnaCastManager.castVideo(
                     device = device,
-                    title = request.title,
-                    rawUrl = request.url,
+                    title = activeTitle,
+                    rawUrl = activeUrl,
                     startPositionMs = startPos
                 )
                 showCastDialog = false
@@ -1511,6 +2510,79 @@ fun VideoPlayerScreen(
                 showCastDialog = false
             }
         )
+    }
+}
+
+@Composable
+private fun speedAccentColor(
+    state: SourceSpeedState,
+    defaultColor: Color,
+    onDarkSurface: Boolean = true
+): Color {
+    return when (state) {
+        is SourceSpeedState.Success -> {
+            if (state.isLocal || state.speedBps >= 2L * 1024L * 1024L) {
+                if (onDarkSurface) Color(0xFF81C784) else Color(0xFF2E7D32)
+            } else if (state.speedBps >= 600L * 1024L) {
+                if (onDarkSurface) Color(0xFFFFCA28) else Color(0xFFEF6C00)
+            } else {
+                if (onDarkSurface) Color(0xFFFF8A80) else Color(0xFFC62828)
+            }
+        }
+        is SourceSpeedState.Failed -> if (onDarkSurface) Color(0xFFFF8A80) else Color(0xFFC62828)
+        else -> defaultColor
+    }
+}
+
+@Composable
+private fun SourceSpeedBadge(
+    speedState: SourceSpeedState,
+    onDarkSurface: Boolean
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        when (speedState) {
+            SourceSpeedState.Testing -> {
+                CircularProgressIndicator(
+                    color = if (onDarkSurface) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.primary,
+                    strokeWidth = 1.6.dp,
+                    modifier = Modifier.size(11.dp)
+                )
+                Text(
+                    text = "测速中...",
+                    color = if (onDarkSurface) Color.White.copy(alpha = 0.72f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            is SourceSpeedState.Success -> {
+                val color = speedAccentColor(
+                    state = speedState,
+                    defaultColor = if (onDarkSurface) Color.White else MaterialTheme.colorScheme.primary,
+                    onDarkSurface = onDarkSurface
+                )
+                Text(
+                    text = speedState.shortLabel(),
+                    color = color,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            is SourceSpeedState.Failed -> {
+                val color = speedAccentColor(
+                    state = speedState,
+                    defaultColor = if (onDarkSurface) Color(0xFFFF8A80) else MaterialTheme.colorScheme.error,
+                    onDarkSurface = onDarkSurface
+                )
+                Text(
+                    text = speedState.reason,
+                    color = color,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            SourceSpeedState.Idle -> Unit
+        }
     }
 }
 

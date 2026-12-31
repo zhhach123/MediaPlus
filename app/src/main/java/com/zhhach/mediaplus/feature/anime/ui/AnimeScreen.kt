@@ -145,7 +145,14 @@ fun AnimeScreen(
                     title = title,
                     imgUrl = state.animeDetail?.imgUrl?.ifBlank { currentItem.imgUrl } ?: currentItem.imgUrl
                 )
-                viewModel.playEpisode(enriched, title, episode, currentSource, onPlayVideo)
+                viewModel.playEpisode(
+                    animeItem = enriched,
+                    animeTitle = title,
+                    episode = episode,
+                    sourceId = currentSource,
+                    detail = state.animeDetail,
+                    onReadyToPlay = onPlayVideo
+                )
             },
             onRelatedClick = { rel -> viewModel.openDetail(rel, currentSource) },
             modifier = modifier

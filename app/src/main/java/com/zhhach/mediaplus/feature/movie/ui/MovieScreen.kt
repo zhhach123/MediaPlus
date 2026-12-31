@@ -31,11 +31,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Bolt
@@ -86,14 +90,19 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
 import com.zhhach.mediaplus.BuildConfig
+import com.zhhach.mediaplus.core.cloud.P115AccountState
+import com.zhhach.mediaplus.core.cloud.XunleiLauncher
 import com.zhhach.mediaplus.core.download.VideoCacheStatus
 import com.zhhach.mediaplus.core.download.VideoCacheTask
 import com.zhhach.mediaplus.core.util.FormatUtil
 import com.zhhach.mediaplus.feature.movie.model.MagnetItem
+import com.zhhach.mediaplus.feature.movie.model.MagnetSortMode
 import com.zhhach.mediaplus.feature.movie.model.MagnetSourceId
 import com.zhhach.mediaplus.feature.movie.model.TorrentTask
 import com.zhhach.mediaplus.feature.movie.model.TorrentTaskState
 import com.zhhach.mediaplus.feature.player.VideoPlayRequest
+import com.zhhach.mediaplus.feature.player.VideoSourceOption
+import com.zhhach.mediaplus.feature.player.matchEpisodeIndex
 import com.zhhach.mediaplus.ui.theme.LocalIsTv
 import com.zhhach.mediaplus.ui.theme.tvFocusRing
 
@@ -107,9 +116,19 @@ fun MovieScreen(
     val state by viewModel.uiState.collectAsState()
     val tasks by viewModel.torrentTasks.collectAsState()
     val videoCacheTasks by viewModel.videoCacheTasks.collectAsState()
+    val p115Account by viewModel.p115AccountState.collectAsState()
     val context = LocalContext.current
     var showPasteMagnetDialog by remember { mutableStateOf(false) }
     var showLibvioDomainDialog by remember { mutableStateOf(false) }
+    var showDoubanDialog by remember { mutableStateOf(false) }
+    var showP115Dialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.require115LoginPrompt) {
+        if (state.require115LoginPrompt) {
+            showP115Dialog = true
+            viewModel.consume115LoginPrompt()
+        }
+    }
 
     val openInSystemBrowser: (String, String) -> Unit = { url, extractCode ->
         if (extractCode.isNotBlank()) {
@@ -188,10 +207,60 @@ fun MovieScreen(
                     lineIndex = lineIdx,
                     episodeIndex = epIdx
                 )
+                val currentLineCount = selectedItem.playLines.getOrNull(lineIdx)?.episodes?.size ?: 1
+                val matchedEntries = mutableListOf<Triple<Int, Int, VideoSourceOption>>()
+                var initialOptionIdx = 0
+                selectedItem.playLines.forEachIndexed { idx, line ->
+                    if (idx == lineIdx) {
+                        initialOptionIdx = matchedEntries.size
+                        matchedEntries += Triple(
+                            idx,
+                            epIdx,
+                            VideoSourceOption(
+                                id = "${selectedItem.uniqueKey}:$idx:${episode.url}",
+                                label = line.name.ifBlank { "线路 ${idx + 1}" },
+                                subtitle = episode.name,
+                                url = episode.url
+                            )
+                        )
+                    } else {
+                        val matchedIdx = matchEpisodeIndex(
+                            targetName = episode.name,
+                            targetIndex = epIdx,
+                            targetCount = currentLineCount,
+                            candidateNames = line.episodes.map { it.name }
+                        )
+                        val matchedEp = matchedIdx?.let { line.episodes.getOrNull(it) }
+                        if (matchedIdx != null && matchedEp != null && matchedEp.url.isNotBlank()) {
+                            matchedEntries += Triple(
+                                idx,
+                                matchedIdx,
+                                VideoSourceOption(
+                                    id = "${selectedItem.uniqueKey}:$idx:${matchedEp.url}",
+                                    label = line.name.ifBlank { "线路 ${idx + 1}" },
+                                    subtitle = matchedEp.name,
+                                    url = matchedEp.url
+                                )
+                            )
+                        }
+                    }
+                }
                 onPlayVideo(
                     VideoPlayRequest(
                         title = "${selectedItem.title} - ${episode.name}",
-                        url = episode.url
+                        url = episode.url,
+                        sources = matchedEntries.map { it.third },
+                        initialSourceIndex = initialOptionIdx,
+                        onSourceSelected = { selectedOptIdx ->
+                            matchedEntries.getOrNull(selectedOptIdx)?.let { (newLineIdx, newEpIdx, opt) ->
+                                viewModel.recordOnlineWatch(
+                                    item = selectedItem,
+                                    episodeName = opt.subtitle.ifBlank { episode.name },
+                                    lineIndex = newLineIdx,
+                                    episodeIndex = newEpIdx
+                                )
+                            }
+                        }
                     )
                 )
             },
@@ -249,7 +318,46 @@ fun MovieScreen(
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
-                Row {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Surface(
+                        onClick = { showDoubanDialog = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF2E7D32).copy(alpha = 0.12f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BookmarkAdded,
+                                contentDescription = "豆瓣片单",
+                                tint = Color(0xFF2E7D32),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (state.doubanCache.items.isNotEmpty()) {
+                                    "豆瓣(${state.doubanCache.items.size})"
+                                } else {
+                                    "豆瓣片单"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF2E7D32),
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { showP115Dialog = true },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (p115Account.isLoggedIn) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                            contentDescription = "115 网盘秒存",
+                            tint = if (p115Account.isLoggedIn) Color(0xFF1565C0) else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     IconButton(
                         onClick = { showPasteMagnetDialog = true },
                         modifier = Modifier.size(38.dp)
@@ -338,11 +446,19 @@ fun MovieScreen(
 
                 MovieSubTab.SEARCH -> MagnetSearchTab(
                     state = state,
+                    p115Account = p115Account,
                     onQueryChange = viewModel::onQueryChange,
                     onSelectSource = viewModel::selectSource,
+                    onSelectSortMode = viewModel::selectMagnetSortMode,
                     onSearch = viewModel::search,
+                    onOpenP115Settings = { showP115Dialog = true },
+                    onOpenDoubanWatchlist = { showDoubanDialog = true },
                     onStream = { item -> viewModel.startOnlineStream(item.magnetUri, item.title) },
                     onDownload = { item -> viewModel.startDownload(item.magnetUri, item.title) },
+                    onSaveTo115 = { item -> viewModel.submitMagnetTo115(item) },
+                    onOpenXunlei = { item ->
+                        XunleiLauncher.openMagnetInXunlei(context, item.magnetUri, item.title)
+                    },
                     onCopyMagnet = { item ->
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("magnet", item.magnetUri))
@@ -545,16 +661,53 @@ fun MovieScreen(
             }
         )
     }
+
+    if (showDoubanDialog) {
+        DoubanWatchlistDialog(
+            cache = state.doubanCache,
+            isLoading = state.isDoubanLoading,
+            progressText = state.doubanProgressText,
+            errorMessage = state.doubanError,
+            onDismiss = { showDoubanDialog = false },
+            onSync = viewModel::syncDoubanWatchlist,
+            onClearCache = viewModel::clearDoubanWatchlist,
+            onSearchOnline = { item ->
+                showDoubanDialog = false
+                viewModel.searchOnlineFromDouban(item)
+            },
+            onSearchMagnet = { item ->
+                showDoubanDialog = false
+                viewModel.searchMagnetFromDouban(item)
+            }
+        )
+    }
+
+    if (showP115Dialog) {
+        P115CloudDialog(
+            manager = viewModel.getP115Manager(),
+            onDismiss = { showP115Dialog = false },
+            onLoginSuccess = {
+                showP115Dialog = false
+                viewModel.onP115LoginSucceeded()
+            }
+        )
+    }
 }
 
 @Composable
 private fun MagnetSearchTab(
     state: MovieUiState,
+    p115Account: P115AccountState,
     onQueryChange: (String) -> Unit,
     onSelectSource: (MagnetSourceId) -> Unit,
+    onSelectSortMode: (MagnetSortMode) -> Unit,
     onSearch: (String?) -> Unit,
+    onOpenP115Settings: () -> Unit,
+    onOpenDoubanWatchlist: () -> Unit,
     onStream: (MagnetItem) -> Unit,
     onDownload: (MagnetItem) -> Unit,
+    onSaveTo115: (MagnetItem) -> Unit,
+    onOpenXunlei: (MagnetItem) -> Unit,
     onCopyMagnet: (MagnetItem) -> Unit,
     onOpenExternal: (MagnetItem) -> Unit
 ) {
@@ -564,12 +717,12 @@ private fun MagnetSearchTab(
     Column(modifier = Modifier.fillMaxSize()) {
         CompactMovieSearchBar(
             query = state.query,
-            placeholder = "搜索影视/番剧/番号，或粘贴磁力链接",
+            placeholder = "搜索 4K 影视/番剧/番号，或粘贴磁力链接",
             onQueryChange = onQueryChange,
             onSearch = { onSearch(null) }
         )
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(visibleSources) { src ->
@@ -577,6 +730,63 @@ private fun MagnetSearchTab(
                     selected = state.selectedSource == src,
                     onClick = { onSelectSource(src) },
                     label = { Text(src.displayName) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        // Sort mode + 115 Cloud + Douban quick strip
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(MagnetSortMode.entries) { mode ->
+                FilterChip(
+                    selected = state.magnetSortMode == mode,
+                    onClick = { onSelectSortMode(mode) },
+                    label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.height(30.dp)
+                )
+            }
+            item {
+                FilterChip(
+                    selected = p115Account.isLoggedIn,
+                    onClick = onOpenP115Settings,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (p115Account.isLoggedIn) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = if (p115Account.isLoggedIn) {
+                                "115·${p115Account.userName.ifBlank { "已绑" }}"
+                            } else {
+                                "绑定 115 秒存"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier.height(30.dp)
+                )
+            }
+            item {
+                FilterChip(
+                    selected = state.doubanCache.items.isNotEmpty(),
+                    onClick = onOpenDoubanWatchlist,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdded,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    },
+                    label = { Text("豆瓣片单", style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.height(30.dp)
                 )
             }
         }
@@ -589,7 +799,7 @@ private fun MagnetSearchTab(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator()
                         Spacer(modifier = Modifier.height(10.dp))
-                        Text("正在检索磁力索引节点...")
+                        Text("正在检索 Cue 4K 及多节点磁力索引...")
                     }
                 }
             }
@@ -608,11 +818,11 @@ private fun MagnetSearchTab(
             }
 
             state.results.isEmpty() -> {
-                val hotMovies = listOf("Interstellar", "Dune", "Oppenheimer", "Inception", "流浪地球", "哪吒")
+                val hotMovies = listOf("沙丘2", "星际穿越", "奥本海默", "流浪地球2", "哪吒", "Dune")
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 30.dp),
+                        .padding(top = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(
@@ -623,10 +833,11 @@ private fun MagnetSearchTab(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "搜索到磁力后可直接在线边下边播，或离线下载到本地",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "已接入 Cue 4K 蓝光原盘源，支持在线边下边播、115 一键离线秒存与迅雷秒存",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(modifier = Modifier.height(18.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                     Text("热门关键词", style = MaterialTheme.typography.labelLarge)
                     Spacer(modifier = Modifier.height(10.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -647,10 +858,14 @@ private fun MagnetSearchTab(
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
                     items(state.results, key = { "${it.sourceName}-${it.infoHash}-${it.title}" }) { item ->
+                        val itemKey = item.infoHash.ifBlank { item.title }
                         MagnetResultCard(
                             item = item,
+                            isSubmitting115 = state.submitting115Hash == itemKey,
                             onStream = { onStream(item) },
                             onDownload = { onDownload(item) },
+                            onSaveTo115 = { onSaveTo115(item) },
+                            onOpenXunlei = { onOpenXunlei(item) },
                             onCopy = { onCopyMagnet(item) },
                             onExternal = { onOpenExternal(item) }
                         )
@@ -664,8 +879,11 @@ private fun MagnetSearchTab(
 @Composable
 private fun MagnetResultCard(
     item: MagnetItem,
+    isSubmitting115: Boolean,
     onStream: () -> Unit,
     onDownload: () -> Unit,
+    onSaveTo115: () -> Unit,
+    onOpenXunlei: () -> Unit,
     onCopy: () -> Unit,
     onExternal: () -> Unit
 ) {
@@ -696,13 +914,22 @@ private fun MagnetResultCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        SmallPill(item.sourceName, MaterialTheme.colorScheme.primary)
+                        val sourceColor = if (item.sourceName == "Cue 4K") Color(0xFF6A1B9A) else MaterialTheme.colorScheme.primary
+                        SmallPill(item.sourceName, sourceColor)
                         item.qualityTags.forEach { tag ->
-                            SmallPill(tag, Color(0xFF00897B))
+                            val tagColor = when (tag) {
+                                "4K" -> Color(0xFFD84315)
+                                "杜比视界", "HDR10+", "HDR" -> Color(0xFFE65100)
+                                "REMUX", "蓝光原盘", "蓝光" -> Color(0xFF1565C0)
+                                "全景声" -> Color(0xFF5E35B1)
+                                "中字" -> Color(0xFF2E7D32)
+                                else -> Color(0xFF00897B)
+                            }
+                            SmallPill(tag, tagColor)
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
@@ -731,27 +958,63 @@ private fun MagnetResultCard(
             ) {
                 Button(
                     onClick = onStream,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Rounded.PlayCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.PlayCircle, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("在线播放", maxLines = 1)
+                    Text("边下边播", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                 }
                 FilledTonalButton(
                     onClick = onDownload,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("下载", maxLines = 1)
+                    Text("BT下载", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                 }
-                IconButton(onClick = onCopy) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制磁力")
+                IconButton(onClick = onCopy, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制磁力", modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = onExternal) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "外部打开")
+                IconButton(onClick = onExternal, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "外部打开", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    enabled = !isSubmitting115,
+                    onClick = onSaveTo115,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.weight(1f).height(34.dp)
+                ) {
+                    if (isSubmitting115) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                    } else {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (isSubmitting115) "提交中..." else "115 秒存",
+                        maxLines = 1,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenXunlei,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.weight(1f).height(34.dp)
+                ) {
+                    Icon(Icons.Rounded.FlashOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("迅雷秒存", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
