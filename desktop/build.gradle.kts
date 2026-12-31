@@ -71,7 +71,7 @@ compose.desktop {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe)
             packageName = "MediaPlus"
             packageVersion = "1.8.2"
-            description = "MediaPlus PC - 影视 / 动漫 / 音乐 / 磁力 全能桌面端"
+            description = "MediaPlus PC - Movies, Anime, Music & Magnet Desktop Player"
             vendor = "MediaPlus"
 
             modules(
