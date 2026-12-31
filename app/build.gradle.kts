@@ -35,7 +35,6 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PGYER_API_KEY", "\"${secretValue("pgyer.apiKey", "PGYER_API_KEY")}\"")
-        buildConfigField("String", "PGYER_APP_KEY", "\"${secretValue("pgyer.appKey", "PGYER_APP_KEY")}\"")
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
@@ -46,11 +45,13 @@ android {
         create("phone") {
             dimension = "edition"
             buildConfigField("boolean", "IS_TV_EDITION", "false")
+            buildConfigField("String", "PGYER_APP_KEY", "\"${secretValue("pgyer.appKey", "PGYER_APP_KEY")}\"")
         }
         create("tv") {
             dimension = "edition"
             applicationIdSuffix = ".tv"
             buildConfigField("boolean", "IS_TV_EDITION", "true")
+            buildConfigField("String", "PGYER_APP_KEY", "\"${secretValue("pgyer.tvAppKey", "PGYER_TV_APP_KEY")}\"")
         }
     }
 
